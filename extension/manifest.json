@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Desk TV",
+  "version": "1.0",
+  "description": "Shows the video you are watching on the little desk screen.",
+  "minimum_chrome_version": "116",
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1:47800/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.youtube.com/*",
+        "https://*.netflix.com/*",
+        "https://*.twitch.tv/*",
+        "https://*.vimeo.com/*",
+        "https://*.disneyplus.com/*",
+        "https://*.primevideo.com/*"
+      ],
+      "exclude_matches": ["https://music.youtube.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Desk TV",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" }
+  },
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" }
+}

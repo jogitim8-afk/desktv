@@ -1,0 +1,11 @@
+{
+  "baud": 2000000,
+  "light": 200,
+  "cartoon_fps": 12,
+  "video_mode": "cartoon-fill",
+  "wobble": true,
+  "music": true,
+  "gif_dir": "",
+  "port": "",
+  "http_port": 47800
+}

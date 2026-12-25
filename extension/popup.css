@@ -1,0 +1,17 @@
+:root { color-scheme: light dark; --bg: #fff; --text: #1d2128; --dim: #6b717c; --off: #c6cad1; --green: rgb(46, 196, 130); }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #1d2025; --text: #eceef1; --dim: #9aa1ac; --off: #474c55; }
+}
+body { width: 260px; margin: 0; padding: 14px 16px; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, sans-serif; }
+header { display: flex; align-items: center; gap: 8px; }
+h1 { flex: 1; margin: 0; font-size: 15px; }
+p { margin: 10px 0 0; overflow-wrap: anywhere; }
+#sending { color: var(--dim); }
+i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--off); }
+.ok i { background: var(--green); }
+input { position: absolute; opacity: 0; }
+label span { display: flow-root; width: 34px; height: 20px; border-radius: 10px; background: var(--off); cursor: pointer; transition: background .15s; }
+label span::after { content: ""; display: block; width: 16px; height: 16px; margin: 2px; border-radius: 50%; background: #fff; transition: transform .15s; }
+input:checked + span { background: var(--green); }
+input:checked + span::after { transform: translateX(14px); }
+input:focus-visible + span { outline: 2px solid var(--green); outline-offset: 2px; }

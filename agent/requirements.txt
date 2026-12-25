@@ -1,0 +1,8 @@
+Pillow>=10
+pyserial>=3.5
+dbus-next>=0.2.3; sys_platform == "linux"
+winrt-runtime>=2.3,<4; sys_platform == "win32"
+winrt-Windows.Foundation>=2.3,<4; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=2.3,<4; sys_platform == "win32"
+winrt-Windows.Media.Control>=2.3,<4; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=2.3,<4; sys_platform == "win32"
