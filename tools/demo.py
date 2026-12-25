@@ -115,8 +115,7 @@ def music_sheet():
 
 
 def card_sheet():
-    screen = video.VideoScreen(None, {"video_mode": "cartoon-fill", "cartoon_fps": 12,
-                                      "wobble": True})
+    screen = video.VideoScreen(None)
     info = {"title": "Stranger Things: Chapter One", "site": "netflix.com", "pos": 754,
             "dur": 2880, "playing": True}
     card = screen.title_card
@@ -186,33 +185,19 @@ def video_sheet():
                 "eq=brightness=-0.33:contrast=0.7,noise=alls=9:allf=t"),
         }
     clips["face + noise"] = portrait_clip()
-    rows, all_times = [], []
+    rows = []
     for name, clip in clips.items():
-        sources = [video.fill(video.decode(j)) for j in clip]
-        times = {}
-        for mode in video.MODES:
-            screen = video.VideoScreen(None, {"video_mode": mode, "cartoon_fps": 12,
-                                              "wobble": True})
-            frames, took = [], []
-            for data in clip:
-                start = time.perf_counter()
-                frame = screen._draw_frame(video.decode(data))
-                jpeg(frame, 72)
-                took.append((time.perf_counter() - start) * 1000)
-                frames.append(frame)
-            times[mode] = frames
-            if mode != "plain-fill":
-                all_times += took
-                print(f"{name}, {mode}: decode+effect+encode avg {sum(took) / len(took):.1f} ms, "
-                      f"max {max(took):.1f} ms")
-            figures(f"{name}, {mode}", frames, 12)
-        rows.append((f"{name}: before / cartoon fill (two poses) / cartoon fit",
-                     [sources[5], times["cartoon-fill"][5], times["cartoon-fill"][9],
-                      times["cartoon-fit"][5]]))
-    print(f"cartoon frames overall: avg {sum(all_times) / len(all_times):.1f} ms, "
-          f"max {max(all_times):.1f} ms")
-    sheet("cartoon", rows)
-    sheet("cartoon_zoom", [(r[0], r[1][:2]) for r in rows[::2]], scale=2)
+        frames, took = [], []
+        for data in clip:
+            start = time.perf_counter()
+            frame = video.fill(video.decode(data))
+            jpeg(frame, 72)
+            took.append((time.perf_counter() - start) * 1000)
+            frames.append(frame)
+        print(f"{name}: decode+encode avg {sum(took) / len(took):.1f} ms, max {max(took):.1f} ms")
+        figures(name, frames, 12)
+        rows.append((name, [frames[5], frames[9]]))
+    sheet("video", rows)
 
 
 if __name__ == "__main__":

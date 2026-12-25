@@ -3,7 +3,7 @@
 The ESP32 desk screen as a tiny cartoon TV. This computer draws every picture and
 sends it over USB.
 
-- **Video** in the browser: shown as a hand-drawn cartoon.
+- **Video** in the browser: shown full screen.
 - **Music**: the album cover with a spinning record.
 - **Nothing playing**: Sparky, a little orange spark, gets up to things.
 
@@ -31,7 +31,6 @@ get it back, delete `Desk TV Agent.lnk` and rename `DeskDash Agent.lnk.off` to
 | Video | left: back 10 s, middle: play/pause, right: forward 10 s |
 | Music | the three buttons, or the cover for play/pause |
 | Sparky | next scene |
-| BOOT, on video | Cartoon 12, Cartoon 8, whole picture, plain |
 | BOOT, on music | album cover or big record |
 | BOOT held | back to the menu |
 
@@ -46,9 +45,6 @@ Put `.gif` or `.webp` files in `gifs/`. They take about every other turn.
 - `baud`: top speed. If it fails the agent steps down and remembers. To try the
   top speed again, delete `~/.cache/desktv-state.json`.
 - `light`: brightness, 1-255. A quarter of it from 23:00 to 7:00 when idle.
-- `cartoon_fps`: 12 (smooth), 8 or 6 (choppier).
-- `video_mode`: `cartoon-fill`, `cartoon-fit` or `plain-fill`.
-- `wobble`: the hand-drawn line shake.
 - `music`, `gif_dir`, `port` (empty = find the board), `http_port`.
 
 Log: `~/.cache/desktv.log` (never holds titles or addresses).

@@ -1,115 +1,13 @@
-"""The video screen, the cartoon effect and the card for protected videos."""
+"""The video screen and the card for protected videos."""
 import io
 import math
-import random
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 from . import text
 from .draw import H, INK, W, WHITE, Pen, badge, clock_time, progress
 
-MODES = ("cartoon-fill", "cartoon-fit", "plain-fill")
-LABELS = {"cartoon-fill": "Cartoon {}", "cartoon-fit": "Cartoon, whole picture",
-          "plain-fill": "Plain"}
-PLAIN_FPS = 12
-
-
-def _bands(levels, soft, mix):
-    """A tone curve with flat steps and short ramps between them (ramps stop flicker).
-    `mix` is how much of the steps to use: the rest is the true brightness."""
-    table = []
-    for v in range(256):
-        x = v / 255 * (levels - 1)
-        step = math.floor(x)
-        t = min(1.0, max(0.0, (x - step - 0.5) / soft + 0.5))
-        value = (step + t * t * (3 - 2 * t)) / (levels - 1) * 255
-        m = mix * min(1.0, v / 100)  # shadows keep their detail
-        table.append(round(value * m + v * (1 - m)))
-    return table
-
-
-LUMA = _bands(7, 0.35, 0.6)
-# A touch more colour. Never round these to steps: that turns skin yellow and greys green.
-CHROMA = [min(255, max(0, round(128 + (v - 128) * 1.12))) for v in range(256)]
-# How much darker than its surroundings a pixel must be to get ink: soft start at 6.
-INK_CURVE = [min(255, max(0, (v - 6) * 40)) for v in range(256)]
-# No lines in near black, where they would only be noise.
-NOT_DARK = [min(255, max(0, (v - 28) * 10)) for v in range(256)]
-# Ink this crowded (0-255, averaged over a small area) is texture, not an outline.
-CALM = [min(255, max(0, 255 - (v - 34) * 9)) for v in range(256)]
-# A line fills about a third of a 9x9 square around it, a speck half as much.
-LONG = [min(255, max(0, (v - 46) * 12)) for v in range(256)]
-BOLD_CURVE = [min(255, max(0, (v - 9) * 26)) for v in range(256)]
-MOVED = [255 if v > 7 else 0 for v in range(256)]
-
-
-def _mesh(seed, cell=40, amount=1.3):
-    """Image.MESH data that nudges a grid by about a pixel: one hand-drawn 'take'."""
-    rng = random.Random(seed)
-    nudge = {(x, y): (rng.uniform(-amount, amount), rng.uniform(-amount, amount))
-             for x in range(0, W + 1, cell) for y in range(0, H + 1, cell)}
-    mesh = []
-    for x in range(0, W, cell):
-        for y in range(0, H, cell):
-            quad = []
-            for cx, cy in ((x, y), (x, y + cell), (x + cell, y + cell), (x + cell, y)):
-                quad += [cx + nudge[cx, cy][0], cy + nudge[cx, cy][1]]
-            mesh.append(((x, y, x + cell, y + cell), quad))
-    return mesh
-
-
-WOBBLES = [_mesh(seed) for seed in (1, 2, 3)]
-
-
-class Cartoon:
-    """Turns successive frames into drawings. Keeps still areas perfectly still."""
-
-    def __init__(self, wobble=True):
-        self.wobble = wobble
-        self.held = None
-        self.pose = 0
-
-    def reset(self):
-        self.held = None
-
-    def __call__(self, frame):
-        """frame: RGB, any size up to 320x240. Returns the same size."""
-        size = frame.size
-        half = frame.resize((size[0] // 2, size[1] // 2), Image.BOX)
-        half = half.filter(ImageFilter.MedianFilter(3))
-        if self.held is not None and self.held.size == half.size:
-            # Sensor and codec noise must not redraw the picture: take only what moved.
-            r, g, b = ImageChops.difference(half, self.held).split()
-            moved = ImageChops.lighter(ImageChops.lighter(r, g), b).point(MOVED)
-            half = Image.composite(half, self.held, moved.filter(ImageFilter.MaxFilter(3)))
-        self.held = half
-        self.pose += 1
-
-        # Colour: smooth at half size, enlarge, then cut into flat bands, which gives
-        # round, clean shapes. Only brightness is banded, so hues stay true.
-        smooth = half.resize(size, Image.BICUBIC).filter(ImageFilter.GaussianBlur(1.1))
-        y, cb, cr = smooth.convert("YCbCr").split()
-        flat = Image.merge("YCbCr", (y.point(LUMA), cb.point(CHROMA),
-                                     cr.point(CHROMA))).convert("RGB")
-
-        # Ink: where a pixel is darker than its neighbourhood (the dark side of an edge).
-        gray = frame.convert("L").filter(ImageFilter.MedianFilter(3))
-        fine = gray.filter(ImageFilter.GaussianBlur(0.7))
-        wide = gray.filter(ImageFilter.GaussianBlur(2.4))
-        lines = ImageChops.subtract(wide, fine).point(INK_CURVE)
-        lines = ImageChops.multiply(lines, wide.point(NOT_DARK))
-        lines = lines.filter(ImageFilter.MedianFilter(3))  # drops specks
-        lines = ImageChops.multiply(lines, lines.filter(ImageFilter.BoxBlur(4)).point(LONG))
-        # Leaves, grass and hair would turn into blots: there, only big shapes get a line.
-        calm = lines.filter(ImageFilter.BoxBlur(9)).point(CALM).filter(ImageFilter.BoxBlur(3))
-        bold = ImageChops.subtract(gray.filter(ImageFilter.GaussianBlur(7)),
-                                   gray.filter(ImageFilter.GaussianBlur(2.6))).point(BOLD_CURVE)
-        bold = ImageChops.multiply(bold, wide.point(NOT_DARK)).point(lambda v: v * 7 // 10)
-        lines = Image.composite(lines, bold, calm)
-        if self.wobble and size == (W, H):
-            lines = lines.transform(size, Image.MESH, WOBBLES[self.pose % 3], Image.BILINEAR)
-        flat.paste(INK, (0, 0), lines)
-        return flat
+FPS = 12
 
 
 def decode(jpeg):
@@ -124,39 +22,17 @@ def fill(image):
 class VideoScreen:
     name = "video"
 
-    def __init__(self, browser, settings):
+    def __init__(self, browser):
         self.browser = browser
-        fps = settings["cartoon_fps"]
-        # What BOOT steps through: (mode, pictures per second).
-        self.presets = [("cartoon-fill", 12), ("cartoon-fill", fps if fps < 12 else 8),
-                        ("cartoon-fit", fps), ("plain-fill", PLAIN_FPS)]
-        self.preset = next(i for i, (mode, rate) in enumerate(self.presets)
-                           if mode == settings["video_mode"]
-                           and (mode != "cartoon-fill" or (rate == 12) == (fps == 12)))
-        self.mode = settings["video_mode"]
-        self.cartoon = Cartoon(settings["wobble"])
         self.title_card = ProtectedCard()
-        self._key = self._picture = None
-        self._bar_until = self._label_until = self._flash_until = 0.0
+        self._number = self._picture = None
+        self._bar_until = self._flash_until = 0.0
         self._flash = None
 
     @property
     def fps(self):
         info = self.browser.video()
-        if info and info["protected"]:
-            return 8
-        return self.presets[self.preset][1]
-
-    def _draw_frame(self, frame):
-        if self.mode == "plain-fill":
-            return fill(frame)
-        if self.mode == "cartoon-fill":
-            return self.cartoon(fill(frame))
-        inner = ImageOps.contain(frame, (W, H), Image.BILINEAR)
-        inner = inner.crop((0, 0, inner.width & ~1, inner.height & ~1))
-        canvas = Image.new("RGB", (W, H), (0, 0, 0))
-        canvas.paste(self.cartoon(inner), ((W - inner.width) // 2, (H - inner.height) // 2))
-        return canvas
+        return 8 if info and info["protected"] else FPS
 
     def render(self, now):
         info = self.browser.video() or {"playing": False, "title": "", "site": "", "pos": 0,
@@ -165,14 +41,12 @@ class VideoScreen:
         if info["protected"]:
             image = self.title_card.render(now, info)
         else:
-            key = (number, self.mode)
-            if jpeg and key != self._key and (info["playing"] or self._picture is None
-                                              or self._key[1] != self.mode):
+            if jpeg and number != self._number and (info["playing"] or self._picture is None):
                 try:
-                    self._picture = self._draw_frame(decode(jpeg))
+                    self._picture = fill(decode(jpeg))
                 except (OSError, ValueError, SyntaxError):
                     pass  # a damaged frame: keep the last one
-                self._key = key
+                self._number = number
             if self._picture is None:
                 image = self.title_card.render(now, info, "Starting…")
             else:
@@ -193,11 +67,6 @@ class VideoScreen:
             progress(d, (14, H - 15, W - 14, H - 9), info["pos"] / info["dur"])
             text.draw(d, (14, H - 32), clock_time(info["pos"]), 12, WHITE)
             text.draw(d, (W - 14, H - 32), clock_time(info["dur"]), 12, WHITE, "r")
-        if now < self._label_until and not info["protected"]:
-            label = LABELS[self.mode].format(self.presets[self.preset][1])
-            w = text.width(label, 16) + 24
-            d.rounded_rectangle(((W - w) / 2, 8, (W + w) / 2, 34), 13, INK, WHITE, 2)
-            text.draw(d, (W / 2, 12), label, 16, WHITE, "m")
 
     def on_tap(self, x, y, now):
         self._bar_until = now + 2.0
@@ -214,10 +83,7 @@ class VideoScreen:
             self._flash = ("pause" if info and info["playing"] else "play", W // 2, "")
 
     def on_boot(self, now):
-        self.preset = (self.preset + 1) % len(self.presets)
-        self.mode = self.presets[self.preset][0]
-        self.cartoon.reset()
-        self._label_until = now + 1.5
+        pass  # one look only, nothing to switch
 
 
 class ProtectedCard:

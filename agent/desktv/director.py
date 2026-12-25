@@ -50,7 +50,7 @@ class Director:
         self.hour, self.clock = hour, clock
         self.light_level = settings["light"]
         self.use_music = settings["music"]
-        self.video = VideoScreen(browser, settings)
+        self.video = VideoScreen(browser)
         self.music = MusicScreen(self._music_command)
         self.idle = IdleScreen(settings["gif_dir"], claude, hour)
         self.screen = self.idle
@@ -62,7 +62,6 @@ class Director:
     def reset(self):
         """A new cast: no transition left over, no stale picture."""
         self._wipe, self._last = [], None
-        self.video.cartoon.reset()
         self.idle.scene = None
 
     def _music_command(self, cmd):
@@ -123,8 +122,8 @@ class Director:
         video = self.browser.video()
         self.browser.want = bool(video and not video["protected"]
                                  and (self.screen is self.video or wanted is self.video))
-        # Twice our rate, so every held pose has a new picture to take.
-        self.browser.fps = min(24, self.video.presets[self.video.preset][1] * 2)
+        # Twice our rate, so there is always a new picture to take.
+        self.browser.fps = min(24, self.video.fps * 2)
 
     @property
     def fps(self):

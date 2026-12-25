@@ -13,9 +13,6 @@ FALLBACK = (460800, 921600, 1500000, 2000000)        # the steps down when one f
 DEFAULTS = {
     "baud": 2000000,           # highest serial speed to try
     "light": 200,              # screen brightness, 0-255 (dimmed to a quarter at night when idle)
-    "cartoon_fps": 12,         # held poses per second for video: 12, or 8 / 6 for choppier
-    "video_mode": "cartoon-fill",  # or cartoon-fit, plain-fill
-    "wobble": True,            # hand-drawn line wobble in cartoon video
     "music": True,             # show the music screen
     "gif_dir": "",             # "" = ~/desktv/gifs
     "port": "",                # "" = find the board by its USB id
@@ -46,10 +43,6 @@ def load_settings(path=None):
         log.warning("settings.json is unreadable, using the defaults")
     if settings["baud"] not in BAUDS:
         settings["baud"] = DEFAULTS["baud"]
-    if settings["cartoon_fps"] not in (6, 8, 12):
-        settings["cartoon_fps"] = DEFAULTS["cartoon_fps"]
-    if settings["video_mode"] not in ("cartoon-fill", "cartoon-fit", "plain-fill"):
-        settings["video_mode"] = DEFAULTS["video_mode"]
     settings["light"] = min(255, max(1, settings["light"]))
     settings["gif_dir"] = settings["gif_dir"] or str(ROOT / "gifs")
     return settings

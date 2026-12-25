@@ -194,10 +194,10 @@ def test_pipeline():
             wait(lambda: len(cmds) >= 3, 3, "video commands")
             assert cmds[:3] == ["back", "playpause", "forward"], cmds
             screen = rig.app.director.video
-            for expected in (("cartoon-fill", 8), ("cartoon-fit", 12), ("plain-fill", 12),
-                             ("cartoon-fill", 12)):
-                board.say("boot")
-                wait(lambda: (screen.mode, screen.fps) == expected, 2, f"BOOT to {expected}")
+            board.say("boot")  # does nothing on video, and must not upset it
+            shown = len(pictures)
+            wait(lambda: len(pictures) > shown + 6, 2, "video after BOOT")
+            assert rig.app.director.screen is screen
         finally:
             stop.set()
             thread.join()
@@ -205,7 +205,7 @@ def test_pipeline():
         time.sleep(1)
         board.canvas.save(SCREENS / "board-4-protected.png")
         assert not rig.state(protected=True)[1]["want"], "asked for protected frames"
-        assert 10.5 < rate < 13, f"cartoon video ran at {rate:.1f} pictures/s"
+        assert 10.5 < rate < 13, f"video ran at {rate:.1f} pictures/s"
         return (f"idle, music, video, protected ok; video {rate:.1f} pictures/s, JPEG avg "
                 f"{sum(sizes) // len(sizes)} B, largest {max(sizes)} B, gap between pictures "
                 f"median {gaps[len(gaps) // 2] * 1000:.0f} / 95% {gaps[len(gaps) * 95 // 100] * 1000:.0f} ms; "
