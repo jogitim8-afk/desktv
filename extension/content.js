@@ -11,6 +11,8 @@
   let since = 0;            // when it started playing: the newest tab wins
   let pausedAt = 0;
   let sentStill = '';       // the paused picture already sent
+  let enabled = false;      // the switch in the popup
+  let searched = [], searchAt = 0;
   const canvas = document.createElement('canvas');   // never added to the page
   const probe = new OffscreenCanvas(32, 18);
 
@@ -19,6 +21,9 @@
   function allVideos() {
     const found = [...document.querySelectorAll('video')];
     if (found.length) return found;
+    // Looking through a whole page is slow: at most every 3 s, and for 1 % of the time.
+    const begun = performance.now();
+    if (begun < searchAt) return searched.filter(v => v.isConnected);
     const walk = root => {                        // some players hide in a shadow root
       for (const el of root.querySelectorAll('*')) {
         if (!el.shadowRoot) continue;
@@ -27,6 +32,9 @@
       }
     };
     walk(document);
+    const now = performance.now();
+    searchAt = now + Math.max(3000, (now - begun) * 100);
+    searched = found;
     return found;
   }
 
@@ -46,7 +54,33 @@
     return best;
   }
 
-  function title() {
+  // What Netflix plays: from netflix.js, or else from the player's controls. Those come and
+  // go, so the last names seen are kept for as long as the same video is open.
+  let seen = { path: '', show: '', episode: '' };
+  function netflixNames() {
+    if (seen.path !== location.pathname) seen = { path: location.pathname, show: '', episode: '' };
+    try {
+      const data = JSON.parse(document.documentElement.dataset.desktv);
+      if (location.pathname.match(/\d+/)?.[0] === data.id) return Object.assign(seen, data);
+    } catch { /* not there */ }
+    const box = document.querySelector('[data-uia="video-title"]');
+    if (box) {
+      const parts = (box.children.length ? [...box.children] : [box])
+        .map(el => el.textContent.trim()).filter(Boolean);
+      if (parts.length) { seen.show = parts[0]; seen.episode = parts.slice(1).join(' · '); }
+    }
+    return seen;
+  }
+
+  function names() {
+    if (site() === 'Netflix') {
+      const { show, episode } = netflixNames();
+      return { title: show || pageTitle(), episode };
+    }
+    return { title: pageTitle(), episode: '' };
+  }
+
+  function pageTitle() {
     return document.title.replace(/^\(\d+\+?\)\s*/, '').replace(/\s+-\s+YouTube$/, '');
   }
 
@@ -91,7 +125,7 @@
       clearInterval(timer);
       return;
     }
-    const next = findVideo();
+    const next = enabled ? findVideo() : null;
     if (next !== video) { video = next; sentStill = ''; }
     if (!video) {
       if (port) { port.disconnect(); port = null; }
@@ -112,7 +146,7 @@
       since,
       state: {
         playing: !video.paused && !video.ended,
-        title: title(),
+        ...names(),
         site: site(),
         pos: Math.round(video.currentTime * 10) / 10,
         dur: Number.isFinite(video.duration) ? Math.round(video.duration * 10) / 10 : 0,
@@ -177,6 +211,9 @@
   // media events don't bubble, so listen on the way down
   for (const name of EVENTS) document.addEventListener(name, update, true);
   addEventListener('pagehide', () => { if (port) { port.disconnect(); port = null; } });
-  const timer = setInterval(() => { if (!port) update(); }, 1000);
-  update();
+  const timer = setInterval(() => { if (enabled && !port) update(); }, 1000);
+  chrome.storage.local.get({ enabled: true }).then(v => { enabled = v.enabled; update(); });
+  chrome.storage.onChanged.addListener(changes => {
+    if (changes.enabled) { enabled = changes.enabled.newValue; update(); }
+  });
 })();

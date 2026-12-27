@@ -1,46 +1,35 @@
-"""Decides which screen is up, and wipes from one to the next."""
+"""Decides which screen is up, and fades from one to the next."""
 import datetime
-import re
 import time
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from .claude import claude_state
-from .draw import H, INK, ORANGE, W
+from .config import fault
 from .idle import IdleScreen, is_night
 from .music import MusicScreen
-from .video import VideoScreen
+from .stage import H, W, ease
+from .video import VideoScreen, same_title
 
 PAUSE_KEEP = 60.0
 LEAVE_AFTER = 1.5   # a change must last this long before the screen follows
 WAKE_AFTER = 0.4    # leaving idle can be quicker
-WIPE = (0.62, 0.28, 0.0, 0.3, 0.68)  # size of the iris in each frame
-WIPE_FPS = 12
-
-
-def _words(title):
-    title = re.sub(r"^\(\d+\)\s*", "", title.casefold())
-    return re.sub(r"\s+[-|–—]\s+(youtube|netflix|youtube music|twitch|vimeo)$", "", title).strip()
+WIPE = 7            # pictures in a change of screen
+WIPE_FPS = 15
 
 
 def same_video(player, video):
-    a, b = _words(player["title"]), _words(video["title"])
-    return bool(a and b) and (a in b or b in a)
+    """Whether a browser's own player is the video that the extension reports."""
+    return (same_title(player["title"], video["title"])
+            or player["title"].casefold() == video["site"].casefold())  # all that Netflix's page tells
 
 
-def iris(image, size):
-    """The picture seen through a round hole with a cartoon rim."""
-    out = Image.new("RGB", (W, H), INK)
-    r = int(size * 205)
-    if r > 0:
-        box = (W // 2 - r, H // 2 - r, W // 2 + r, H // 2 + r)
-        mask = Image.new("L", (W, H), 0)
-        ImageDraw.Draw(mask).ellipse(box, 255)
-        out.paste(image, (0, 0), mask)
-        d = ImageDraw.Draw(out)
-        d.ellipse(box, outline=ORANGE, width=7)
-        d.ellipse(box, outline=INK, width=2)
-    return out
+def fade(old, new, part):
+    """The new picture opens from the middle through a wide soft edge."""
+    edge = 110
+    start = ease(part) * (181 + edge)
+    mask = Image.radial_gradient("L").point([round(255 * min(1, max(0, (start - i) / edge))) for i in range(256)])
+    return Image.composite(new, old, mask.resize((W, H), Image.BILINEAR))
 
 
 class Director:
@@ -57,11 +46,11 @@ class Director:
         self._candidate, self._since = self.idle, 0.0
         self._player = None       # name of the MPRIS player on the music screen
         self._music_seen = None   # (info, paused since)
-        self._wipe, self._old, self._last = [], None, None
+        self._wipe, self._old, self._last, self._shown = 0, None, None, None
 
     def reset(self):
         """A new cast: no transition left over, no stale picture."""
-        self._wipe, self._last = [], None
+        self._wipe, self._last, self._shown = 0, None, None
         self.idle.scene = None
 
     def _music_command(self, cmd):
@@ -114,8 +103,6 @@ class Director:
         hold = WAKE_AFTER if self.screen is self.idle else LEAVE_AFTER
         if wanted is not self.screen and now - self._since >= hold:
             self.screen = wanted
-            self._old = self._last
-            self._wipe = list(WIPE) if self._last else []
             if wanted is self.idle:
                 self.idle.scene = None
         # Ask the browser for pictures as soon as video is on its way up.
@@ -131,20 +118,26 @@ class Director:
 
     @property
     def light(self):
-        if self.screen is self.idle and is_night(self.hour()) and self.idle.scene != "needs you":
+        if self.screen is self.idle and is_night(self.hour()) and self.idle.scene != "needs_you":
             return max(1, self.light_level // 4)
         return self.light_level
 
     def render(self):
         now = self.clock()
+        try:
+            picture = self.screen.render(now)
+        except Exception as e:             # better one of Clawd's films than a dead screen
+            fault(f"{self.screen.name} screen", e)
+            picture = self.idle.render(now)
+        shown = (self.screen, self.idle.scene if self.screen is self.idle else None)
+        if shown != self._shown:           # another screen, or the next film
+            self._wipe = WIPE if self._last else 0
+            self._old, self._shown = self._last, shown
         if self._wipe:
-            size = self._wipe.pop(0)
-            if len(self._wipe) >= 2:      # closing over the old picture
-                return iris(self._old, size)
-            self._last = self.screen.render(now)
-            return iris(self._last, size)
-        self._last = self.screen.render(now)
-        return self._last
+            picture = fade(self._old, picture, 1 - self._wipe / (WIPE + 1))
+            self._wipe -= 1
+        self._last = picture
+        return picture
 
     def on_tap(self, x, y):
         self.screen.on_tap(x, y, self.clock())

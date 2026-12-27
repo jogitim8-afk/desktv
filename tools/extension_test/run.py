@@ -243,6 +243,16 @@ PAGE = """<!doctype html><meta charset=utf-8><title>(3) %s - YouTube</title>
 """
 
 
+NETFLIX = """<!doctype html><meta charset=utf-8><title>Netflix</title>
+<video src=/clip.webm muted autoplay loop width=640></video>
+<script>
+const episodes = [{id: 101, seq: 1, title: 'Pilot'}, {id: 102, seq: 2, title: 'Second'}];
+const all = {101: {_metadata: {video: {type: 'show', id: 100, title: 'Test Show', seasons: [{seq: 3, episodes}]}}},
+             103: {_metadata: {video: {type: 'movie', id: 103, title: 'Test Film'}}}};
+window.netflix = {appContext: {state: {playerApp: {getState: () => ({videoPlayer: {videoMetadata: all}})}}}};
+</script>"""
+
+
 def main():
     shots = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     tmp = Path(tempfile.mkdtemp(prefix="desktv-test-"))
@@ -256,6 +266,9 @@ def main():
                         "-b:v", "600k", "-g", "30", str(web / f"{name}.webm")], check=True)
     (web / "a.html").write_text(PAGE % ("First video", "clip.webm", 640))
     (web / "b.html").write_text(PAGE % ("Second video", "tall.webm", 300))
+    (web / "watch").mkdir()
+    for n in (101, 102, 103, 104):
+        (web / "watch" / f"{n}.html").write_text(NETFLIX)
     (web / "dark.html").write_text(PAGE % ("Dark scene", "black.webm", 640))
 
     agent = Agent()
@@ -268,11 +281,18 @@ def main():
     manifest = json.loads((ext / "manifest.json").read_text())
     shipped = json.dumps(manifest)
     check("localhost" not in shipped and "<all_urls>" not in shipped, "shipped manifest has no test site")
-    manifest["content_scripts"][0]["matches"].append("http://localhost/*")
+    for script in manifest["content_scripts"]:
+        script["matches"].append("http://localhost/*")
     manifest["host_permissions"] = [f"http://127.0.0.1:{port}/*"]
     (ext / "manifest.json").write_text(json.dumps(manifest))
     bg = (ext / "background.js").read_text()
     (ext / "background.js").write_text(bg.replace("127.0.0.1:47800", f"127.0.0.1:{port}"))
+
+    content = (ext / "content.js").read_text()   # /watch/ pages play Netflix
+    host = "location.hostname.split('.')"
+    assert content.count(host) == 1
+    (ext / "content.js").write_text(content.replace(
+        host, "(location.pathname.startsWith('/watch/') ? 'www.netflix.com' : location.hostname).split('.')"))
 
     browser = Browser(find_chromium(), tmp / "profile", ext)
     try:
@@ -306,7 +326,7 @@ def run(browser, agent, port, base, shots):
     h = frames[-1][2]
     check(h.get("X-DeskTV") == "1" and h.get("Content-Type") == "image/jpeg", "frame headers")
     s = agent.state()
-    check(set(s) == {"playing", "title", "site", "pos", "dur", "protected"} and s["playing"]
+    check(set(s) == {"playing", "title", "episode", "site", "pos", "dur", "protected"} and s["playing"]
           and s["title"] == "First video" and s["dur"] == 20 and not s["protected"], "state body", json.dumps(s))
     states = agent.since(t, "/state")
     check(2 <= len(states) <= 5 and states[0][2].get("X-DeskTV") == "1", "state about once a second",
@@ -371,6 +391,26 @@ def run(browser, agent, port, base, shots):
     browser.js(a, main + ".remove()")
     check(until(lambda: agent.state() == {"gone": True}), "gone when the video is closed")
 
+    # Netflix: names from the player's data, then from its controls
+    def shows(title, episode):
+        return until(lambda: (agent.state().get("title"), agent.state().get("episode")) == (title, episode))
+
+    n_id, n = browser.tab(base + "watch/101.html")
+    check(shows("Test Show", "S3 E1 · Pilot") and agent.state()["site"] == "Netflix", "Netflix show and episode")
+    browser.js(n, "history.pushState({}, '', '102.html')")
+    check(shows("Test Show", "S3 E2 · Second"), "Netflix next episode")
+    browser.js(n, "history.pushState({}, '', '103.html')")
+    check(shows("Test Film", ""), "Netflix film")
+    browser.js(n, "delete window.netflix; history.pushState({}, '', '104.html')")
+    check(shows("Netflix", ""), "Netflix without any names")
+    browser.js(n, "document.body.insertAdjacentHTML('beforeend', '<div data-uia=video-title>"
+                  "<h4>Other Show</h4><span>E4</span><span>Name</span></div>')")
+    check(shows("Other Show", "E4 · Name"), "Netflix names from the controls")
+    browser.js(n, "document.querySelector('[data-uia]').remove()")
+    time.sleep(2.5)
+    check(shows("Other Show", "E4 · Name"), "names stay when the controls hide")
+    browser.call("Target.closeTarget", targetId=n_id)
+
     # dark scene, with and without media keys
     d_id, d = browser.tab(base + "dark.html")
     check(until(lambda: agent.state().get("title") == "Dark scene"), "dark page seen")
@@ -407,7 +447,7 @@ def run(browser, agent, port, base, shots):
 
     # popup and switch
     p_id, p = browser.tab(f"chrome-extension://{browser.ext_id}/popup.html")
-    text = "document.body.innerText"
+    text = "document.body?.innerText ?? ''"  # there is no body yet while it loads
     check(until(lambda: "Connected" in browser.js(p, text)), "popup says connected")
     check(until(lambda: "Sending the picture" in browser.js(p, text)), "popup says what it sends",
           browser.js(p, text).replace("\n", " | "))

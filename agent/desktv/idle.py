@@ -1,15 +1,23 @@
-"""The idle screen: picks Sparky scenes and the user's own GIFs, one after another."""
+"""The idle screen: picks Clawd's films and the user's own GIFs, one after another."""
+import bisect
+import io
+import math
 import random
+import threading
+import time
 from pathlib import Path
 
 from PIL import Image, ImageOps
 
 from .config import log
-from .draw import H, W, Pen
-from .scenes import ALL, DAY
+from .films import ALL, DAY, load
+from .stage import H, W
 
-FPS = 10
-MAX_PIXELS = 4_000_000  # per GIF frame; bigger ones would stall the agent
+FPS = 15
+EARLY = 3.0             # seconds before the end the next one is made ready
+MAX_PIXELS = 4_000_000  # per GIF frame
+LONGEST = 15.0          # seconds shown of a long GIF
+READ_TIME = 10.0        # a GIF that takes longer to read is cut there
 
 
 def is_night(hour):
@@ -17,36 +25,65 @@ def is_night(hour):
 
 
 class Gif:
-    """An animated file played frame by frame on its own timing."""
+    """An animated file on its own timing, read completely and kept as small pictures.
+
+    Reading a big one takes seconds, so do it in a thread."""
 
     def __init__(self, path):
         self.path = path
-        self.image = Image.open(path)
-        if self.image.width * self.image.height > MAX_PIXELS:
-            raise ValueError("too large")
-        self.times, total = [], 0.0
-        for i in range(min(getattr(self.image, "n_frames", 1), 600)):
-            self.image.seek(i)
-            self.image.load()  # WebP only knows a frame's duration after decoding it
-            ms = self.image.info.get("duration") or 100
-            total += (ms if ms > 10 else 100) / 1000  # browsers treat 0 as 0.1 s too
-            self.times.append(total)
+        self.times, self._pictures, total = [], [], 0.0
+        with Image.open(path) as image:
+            if image.width * image.height > MAX_PIXELS:
+                raise ValueError("too large")
+            give_up = time.monotonic() + READ_TIME
+            for i in range(getattr(image, "n_frames", 1)):
+                image.seek(i)
+                frame = image.convert("RGBA")  # WebP only knows a frame's duration after this
+                ms = image.info.get("duration") or 100
+                total += (ms if ms > 10 else 100) / 1000  # browsers treat 0 as 0.1 s too
+                self.times.append(total)
+                self._pictures.append(self._small(frame))
+                if total >= LONGEST or time.monotonic() > give_up:
+                    break
+                time.sleep(0.002)  # the screen goes on meanwhile
         self.total = total
         # Whole loops only, between 6 and 15 seconds where the file allows.
-        self.length = total * max(1, int(-(-6 // total))) if total < 15 else 15.0
+        self.length = min(LONGEST, total * max(1, math.ceil(6 / total)))
         self._shown, self._frame = None, None
 
+    @staticmethod
+    def _small(frame):
+        flat = Image.new("RGBA", frame.size, (38, 26, 36, 255))
+        flat.alpha_composite(frame)
+        out = io.BytesIO()
+        ImageOps.fit(flat.convert("RGB"), (W, H), Image.BILINEAR).save(out, "JPEG", quality=95, subsampling=0)
+        return out.getvalue()
+
     def render(self, t):
-        t %= self.total
-        index = next((i for i, end in enumerate(self.times) if t < end), 0)
+        index = min(bisect.bisect_right(self.times, t % self.total), len(self.times) - 1)
         if index != self._shown:
-            self.image.seek(index)
-            frame = self.image.convert("RGBA")
-            flat = Image.new("RGBA", frame.size, (38, 26, 36, 255))
-            flat.alpha_composite(frame)
-            self._frame = ImageOps.fit(flat.convert("RGB"), (W, H), Image.BILINEAR)
-            self._shown = index
+            self._shown, self._frame = index, Image.open(io.BytesIO(self._pictures[index])).convert("RGB")
         return self._frame.copy()
+
+
+class Coming:
+    """What is shown next, made ready in a thread while the present film goes on."""
+
+    def __init__(self, what):
+        self.what, self.scene, self.error, self.done = what, None, None, False
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            if isinstance(self.what, Path):
+                self.scene = Gif(self.what)
+            else:
+                self.scene = self.what
+                film = load(self.what)
+                film.draw(0.0, film.LENGTH)  # paints its backdrop
+        except Exception as e:  # a film's fault is reported when its turn comes
+            self.error = e
+        self.done = True
 
 
 class IdleScreen:
@@ -61,14 +98,24 @@ class IdleScreen:
         self._turn = 0
         self._bag, self._gifs, self._broken = [], [], set()
         self._claude, self._claude_at = "idle", -1e9
+        self._next = None                 # a Coming
+        self._hurry = False               # a tap: don't wait for the end
+        self._failed = set()              # films with a fault: not shown again
 
     def _gif_files(self):
         try:
-            files = sorted(p for p in self.gif_dir.iterdir()
-                           if p.suffix.lower() in (".gif", ".webp") and p.is_file())
+            found = sorted(self.gif_dir.iterdir())
         except OSError:
             return []
-        return [p for p in files if (p, p.stat().st_mtime) not in self._broken]
+        files = []
+        for path in found:
+            try:
+                if (path.suffix.lower() in (".gif", ".webp") and path.is_file()
+                        and (path, path.stat().st_mtime) not in self._broken):
+                    files.append(path)
+            except OSError:
+                pass  # deleted this very moment
+        return files
 
     def _from_bag(self, bag, items):
         """Random order, nothing twice until everything has had its turn."""
@@ -80,23 +127,25 @@ class IdleScreen:
         return bag.pop()
 
     def _pick(self):
+        """What to show next: the name of a film, the path of a GIF, or None."""
         self._turn += 1
-        if self._claude == "working" and self._turn % 2 and self.scene != "typing":
+        if self._claude == "working" and self._turn % 2 and self._usable("typing"):
             return "typing"
-        if is_night(self.hour()) and self._turn % 2 and self.scene != "sleeping":
+        if is_night(self.hour()) and self._turn % 2 and self._usable("sleeping"):
             return "sleeping"
         files = self._gif_files()
-        # Turns alternate between our own scenes and the user's GIFs.
-        while files and self._turn % 4 in (0, 3):
-            path = self._from_bag(self._gifs, files)
-            try:
-                return Gif(path)
-            except Exception as e:
-                self._skip(path, e)
-                files.remove(path)
-        if self._turn % 7 == 0:
+        if files and self._turn % 4 in (0, 3):  # turns alternate between films and GIFs
+            return self._from_bag(self._gifs, files)
+        if self._turn % 7 == 0 and self._usable("clock"):
             return "clock"
-        return self._from_bag(self._bag, list(DAY))
+        return self._film()
+
+    def _film(self):
+        films = [name for name in DAY if name not in self._failed]
+        return self._from_bag(self._bag, films) if films else None
+
+    def _usable(self, name):
+        return name != self.scene and name not in self._failed
 
     def _skip(self, path, error):
         log.warning("skipping broken animation %s (%s)", path.name, type(error).__name__)
@@ -105,39 +154,87 @@ class IdleScreen:
         except OSError:
             pass
 
+    def _fault(self, name, error):
+        log.warning("film %s failed (%s: %s)", name, type(error).__name__, error)
+        self._failed.add(name)
+
     def play(self, scene, now):
-        self.scene, self._start = scene, now
-        self._length = ALL[scene][1] if isinstance(scene, str) else scene.length
+        """scene: the name of a film, a Gif, or None for a dark screen."""
+        self.scene, self._start, self._length = scene, now, 10.0
+        if isinstance(scene, str):
+            try:
+                self._length = load(scene).LENGTH
+            except Exception as e:
+                self._fault(scene, e)
+        elif scene:
+            self._length = scene.length
 
     def next(self, now):
-        self.play(self._pick(), now)
+        """Go on at once, to a film: a GIF would have to be read first."""
+        what, self._next, self._hurry = self._pick(), None, False
+        if isinstance(what, Path):
+            self._gifs.append(what)  # its turn comes later
+            self._turn -= 1
+            what = self._film()
+        self.play(what, now)
+
+    def _go_on(self, now):
+        """Change to what was made ready, as soon as it is."""
+        if self._next is None:
+            what = self._pick()
+            if what is None:
+                return self.next(now)
+            self._next = Coming(what)
+        if not self._next.done:
+            return
+        ready, self._next = self._next, None
+        if isinstance(ready.what, Path) and ready.error:
+            self._skip(ready.what, ready.error)  # and choose another one with the next picture
+            return
+        self._hurry = False
+        self.play(ready.scene, now)
 
     def render(self, now):
         if now - self._claude_at > 1.0:
             before, self._claude, self._claude_at = self._claude, self.claude(), now
             if self._claude == "working" and before != "working":
-                self._turn = 0
+                self._turn, self._next, self._hurry = 0, None, False
                 self.play("typing", now)
-        if self._claude == "waiting":
-            if self.scene != "needs you":
-                self.play("needs you", now)
-        elif self.scene is None or self.scene == "needs you" or now - self._start >= self._length:
+        if self._claude == "waiting" and "needs_you" not in self._failed:
+            if self.scene != "needs_you":
+                self.play("needs_you", now)
+        elif self.scene is None or self.scene == "needs_you":
             self.next(now)
-        # Scenes move in steps, like drawings held on a film.
-        t = int((now - self._start) * FPS + 1e-6) / FPS
-        if not isinstance(self.scene, str):
-            try:
-                return self.scene.render(t)
-            except Exception as e:
+        elif self._hurry or now - self._start >= self._length:
+            self._go_on(now)
+        elif self._next is None and now - self._start > self._length - EARLY:
+            what = self._pick()
+            self._next = Coming(what) if what else None
+        for _ in range(len(ALL) + 1):  # a film with a fault makes room for the next one
+            picture = self._picture(now)
+            if picture:
+                return picture
+            self.next(now)
+        return Image.new("RGB", (W, H))
+
+    def _picture(self, now):
+        """This moment of the scene, or None if it can't be drawn."""
+        t = max(0, int((now - self._start) * FPS + 1e-6)) / FPS
+        if self.scene is None or self.scene in self._failed:
+            return None
+        try:
+            if isinstance(self.scene, str):
+                return load(self.scene).draw(t % self._length, self._length)
+            return self.scene.render(t)
+        except Exception as e:
+            if isinstance(self.scene, str):
+                self._fault(self.scene, e)
+            else:
                 self._skip(self.scene.path, e)
-                self.next(now)
-                return self.render(now)
-        pen = Pen()
-        ALL[self.scene][0](pen, t, self._length)
-        return pen.finish()
+            return None
 
     def on_tap(self, x, y, now):
-        self.next(now)
+        self._hurry = True
 
     def on_boot(self, now):
-        self.next(now)
+        self._hurry = True

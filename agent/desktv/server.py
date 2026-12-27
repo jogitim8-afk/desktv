@@ -1,7 +1,6 @@
 """The HTTP side for the browser extension, on 127.0.0.1 only."""
 import io
 import json
-import math
 import os
 import threading
 import time
@@ -9,17 +8,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from PIL import Image
 
-from .config import log
+from .config import log, number
 
 LIMITS = {"/frame": 200 * 1024, "/state": 8 * 1024}
 STALE = 5.0         # a video that stops reporting is gone
 FRAME_STALE = 3.0
 MAX_FRAME = (426, 240)
-
-
-def _number(value):
-    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-    return float(min(max(value, 0), 1e7)) if ok else 0.0
 
 
 class Browser:
@@ -41,8 +35,9 @@ class Browser:
             state = {"playing": data.get("playing") is True,
                      "protected": data.get("protected") is True,
                      "title": str(data.get("title") or "")[:300],
+                     "episode": str(data.get("episode") or "")[:200],
                      "site": str(data.get("site") or "")[:80],
-                     "pos": _number(data.get("pos")), "dur": _number(data.get("dur"))}
+                     "pos": number(data.get("pos")), "dur": number(data.get("dur"))}
             old = self._state if now - self._state_at < STALE else None
             if state["playing"]:
                 self._paused_at = None

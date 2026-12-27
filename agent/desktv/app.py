@@ -2,6 +2,7 @@
 import threading
 import time
 
+from .config import fault
 from .director import Director
 from .encoder import Encoder
 from .link import Link
@@ -46,6 +47,7 @@ class App:
         if self.link.fresh:  # just started, or a packet was damaged
             self.link.fresh = False
             self.encoder.reset()
+            self._light = None  # it may have been the brightness
         self.director.update()
         now = time.monotonic()
         if now >= self._next and self.link.ready():
@@ -65,7 +67,12 @@ class App:
     def run(self):
         try:
             while not self.stop.is_set():
-                time.sleep(self.step())
+                try:
+                    pause = self.step()
+                except Exception as e:  # one fault must not switch the screen off
+                    fault("main loop", e)
+                    pause = 0.5
+                time.sleep(pause)
         finally:
             self.link.leave()
             self.link.close()

@@ -9,10 +9,12 @@ The agent draws every picture. The board only shows JPEGs and reports touches.
 Other programs on the board react to single serial letters (r clears scores in some games), so **the agent sends nothing until it has read a line that invites it**.
 
 At 115200 baud, text lines from the board:
-- `menu ready, chosen <name>, touch <...>, cast 1`: the menu is open and accepts a cast
+- `menu ready, chosen <name>, touch <...>, reset <why>, cast 1`: the menu is open and accepts a cast
 - `cast wanted`: the user opened the Desk TV tile; repeated every second while it waits
 
-Start: agent sends `@cast <baud>\n`. The board answers `cast ok <baud>\n`, flushes, and switches speed. The agent switches after reading that line, waits 50 ms, and sends PING. With no valid packet for 5 s the board restarts into the menu (115200 again).
+Start: agent sends `\n@cast <baud>\n` (the first newline ends what may be left of a picture). The board answers `cast ok <baud>\n`, flushes, and switches speed. The agent switches after reading that line, waits 50 ms, and sends PING. `<why>` is the chip's reset reason: 1 = RESET pressed or plugged in, 3 = restarted by itself, 4-7 = crash, 9 = low power. After a crash or low power the line is repeated for 10 s, as the agent may still listen at the cast speed. After "no ok" the agent then: 1 stays quiet, 3 asks again at a lower speed, others ask again at the same speed.
+
+With no valid packet for 5 s the board restarts into the menu (115200 again).
 A refused speed gets `cast no\n`. Allowed: 460800, 921600, 1000000, 1500000, 2000000.
 
 In the menu a tile key (`1`-`6`) counts only if nothing else arrives within 30 ms, so the rest of a broken-off picture cannot open a tile. The agent also writes in 512-byte pieces and stops between them when a cast ends.
@@ -29,7 +31,7 @@ Packets, agent to board, little-endian:
 
 Board to agent, text lines at the cast speed:
 - `ok <seq> <microseconds to decode and show>`: after every good packet, when it is done with it
-- `bad <seq> <reason>`: damaged packet; the board finds the next `DC` by itself
+- `bad <seq> <reason>`: damaged packet (`sync` = its first bytes were lost); the board finds the next `DC` by itself
 - `tap <x> <y>`: finger lifted within 600 ms
 - `hold <x> <y>`: finger held 600 ms, sent once
 - `boot`: BOOT tapped
@@ -40,6 +42,6 @@ The agent may have 2 packets waiting for `ok`, never more. The board holds two i
 
 Agent listens on `127.0.0.1:47800` only. Every request needs the header `X-DeskTV: 1` (websites can't add it without permission, and the agent never gives it: no CORS headers, OPTIONS is refused).
 - `POST /state`, JSON, on every change and once a second while a video exists:
-  `{"playing":bool,"title":str,"site":str,"pos":sec,"dur":sec,"protected":bool}`. `protected` = the browser won't give the picture (copy-protected, like Netflix). `{"gone":true}` when the video is closed
+  `{"playing":bool,"title":str,"episode":str,"site":str,"pos":sec,"dur":sec,"protected":bool}`. `protected` = the browser won't give the picture (copy-protected, like Netflix). `title` is the show or film, `episode` like `S1 E3 · Name` or empty (Netflix only). `{"gone":true}` when the video is closed
 - `POST /frame`, a JPEG of the current picture, shape kept, at most 426x240
 Both answer `{"want":bool,"fps":number,"cmds":[...]}`. Send frames only while `want` is true, at `fps`. Commands: `playpause`, `back` (10 s), `forward` (10 s).

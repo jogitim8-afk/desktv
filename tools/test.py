@@ -14,7 +14,9 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "agent"), str(ROOT / "tools")]
@@ -22,13 +24,18 @@ TMP = Path(tempfile.mkdtemp(prefix="desktv-test-"))
 os.environ["DESKTV_CACHE"] = str(TMP / "cache")
 tempfile.tempdir = str(TMP)  # the fake boards live in here too
 
-from PIL import Image  # noqa: E402
+from PIL import Image, ImageChops, ImageStat  # noqa: E402
 
+from desktv import config, idle as idle_module, link as link_module, text  # noqa: E402
 from desktv.app import App  # noqa: E402
+from desktv.cinema import Cinema  # noqa: E402
 from desktv.config import load_settings, setup_logging  # noqa: E402
 from desktv.director import Director  # noqa: E402
+from desktv import films  # noqa: E402
+from desktv.encoder import Encoder  # noqa: E402
 from desktv.idle import Gif, IdleScreen  # noqa: E402
 from desktv.server import Browser  # noqa: E402
+from desktv.video import VideoScreen  # noqa: E402
 from fake_board import FakeBoard  # noqa: E402
 
 SCREENS = ROOT / "build"  # what the fake board showed, to look at
@@ -66,6 +73,7 @@ class Rig:
 
     def __init__(self, **options):
         (TMP / "cache" / "desktv-state.json").unlink(missing_ok=True)
+        config._faults.clear()
         self.board = FakeBoard()
         self.music = FakeMusic()
         self.settings = settings(port=self.board.path, **options)
@@ -75,7 +83,7 @@ class Rig:
         self.http = self.app.server.server_address[1]
 
     def silent_for(self, seconds, what):
-        time.sleep(0.3)
+        time.sleep(0.6)  # up to 4096 bytes were on the line already: 0.36 s at menu speed
         before = self.board.bytes
         time.sleep(seconds)
         assert self.board.bytes == before, f"{what}: {self.board.bytes - before} bytes written"
@@ -102,6 +110,7 @@ class Rig:
         self.board.close()
         if clean:
             assert not self.board.violations, self.board.violations[:5]
+            assert not config._faults, config._faults
 
 
 def frame_jpeg(n):
@@ -233,6 +242,181 @@ def test_bye_and_menu():
         board.say("menu ready, chosen desktv, touch calibrated, cast 1")
         rig.silent_for(1.5, "after a later menu ready")
         return "silent after bye and after later 'menu ready'; 'cast wanted' resumes"
+    finally:
+        rig.close()
+
+
+def test_lost_ok():
+    rig = Rig()
+    board = rig.board
+    try:
+        board.plug()
+        rig.casting()
+        time.sleep(0.5)
+        board.lose_oks = 1
+        time.sleep(7)
+        assert board.casting and board.asked == [2000000], board.asked
+        return "one lost 'ok' line does not end the cast"
+    finally:
+        rig.close()
+
+
+def test_why_restarted():
+    rig = Rig()
+    board = rig.board
+    try:
+        board.plug()
+        rig.casting()
+        time.sleep(0.5)
+        board.menu(4)  # a crash; the line comes at a speed the agent can't read yet
+        wait(lambda: rig.app.link.state == "recover", 5, "noticing the crash")
+        board.menu(4)  # the board repeats it
+        rig.casting()
+        assert rig.app.link.baud == 2000000, "a crash must not lower the speed"
+        time.sleep(0.5)
+        board.menu(1)  # RESET, and once more while the agent wonders what happened
+        wait(lambda: rig.app.link.state == "recover", 5, "noticing the reset")
+        board.menu(1)
+        rig.silent_for(3, "after RESET")
+        assert rig.app.link.baud == 2000000, "RESET must not lower the speed"
+        return "goes on after a crash, stays away after RESET, speed kept"
+    finally:
+        rig.close()
+
+
+def test_lost_request():
+    """After a crash the first @cast gets lost too; the board goes on repeating its line."""
+    rig = Rig()
+    board = rig.board
+    try:
+        board.plug()
+        rig.casting()
+        time.sleep(0.5)
+        board.menu(4)
+        crashed, sent = time.monotonic(), board.bytes
+        board.deaf = 1
+        while not rig.app.link.casting or not board.casting:
+            assert time.monotonic() - crashed < 10.5, "it asked only once"
+            if rig.app.link.state == "casting":  # not noticed yet: only what was on its way
+                most = board.bytes - sent
+            elif not board.casting and not board._reply:
+                board.say("menu ready, chosen desktv, touch calibrated, reset 4, cast 1")
+            time.sleep(0.25)
+        assert board.asked == [2000000] * 3, board.asked
+        return f"asked again after a lost request; {most} bytes to the menu before noticing"
+    finally:
+        rig.close()
+
+
+def test_crash_is_not_a_lost_ok():
+    """Once the board has crashed no new picture may be sent to it."""
+    rig = Rig()
+    board, link = rig.board, rig.app.link
+    pictures, real = [], link._transmit
+
+    def transmit(kind, payload=b""):
+        pictures.append((time.monotonic(), kind))
+        real(kind, payload)
+
+    link._transmit = transmit
+    try:
+        board.plug()
+        for _ in range(3):
+            rig.casting(8)
+            time.sleep(0.6)
+            board.menu(4)
+            crashed = time.monotonic()
+            wait(lambda: link.state == "recover", 5, "noticing the crash")
+            late = [k for at, k in pictures if at > crashed + 0.3 and k == link_module.IMAGE]
+            assert not late, f"{len(late)} pictures sent to the menu"
+            board.menu(4)
+        return "3 crashes: no picture went to the menu"
+    finally:
+        rig.close()
+
+
+def test_woken():
+    """The computer sleeps, the board keeps its power and goes back to its menu."""
+    rig = Rig()
+    board, director = rig.board, rig.app.director
+    try:
+        board.plug()
+        rig.casting()
+        time.sleep(0.5)
+        real = director.update
+
+        def sleep():
+            director.update = real
+            time.sleep(6.5)
+
+        director.update = sleep
+        wait(lambda: not board.casting, 7, "the board giving up")
+        wait(lambda: rig.app.link.state == "listen", 5, "opening the port again")
+        board.menu(1)  # opening the port restarts the real board
+        rig.casting()
+        assert rig.app.link.baud == 2000000, "sleeping must not lower the speed"
+        return "casts again by itself after 6.5 s of sleep"
+    finally:
+        rig.close()
+
+
+def test_two_ports():
+    """Another device with the same USB chip comes first in the list."""
+    stranger, board = FakeBoard(), FakeBoard()
+    real = link_module.find_ports
+    link_module.find_ports = lambda: [stranger.path, board.path]
+    app = App(settings(port=""), music=FakeMusic(), claude=lambda: "idle", hour=lambda: 12)
+    thread = threading.Thread(target=app.run, daemon=True)
+    thread.start()
+    try:
+        stranger.plug(greet=False)
+        board.plug(timeout=10)
+        wait(lambda: board.images > 3, 5, "pictures")
+        assert stranger.bytes == 0, "bytes sent to a stranger"
+        return "moved on from a silent device to the board"
+    finally:
+        app.stop.set()
+        thread.join(5)
+        link_module.find_ports = real
+        stranger.close()
+        board.close()
+
+
+def test_faults():
+    """A fault while drawing is logged once and must not end the cast."""
+    rig = Rig()
+    board = rig.board
+    try:
+        board.plug()
+        rig.casting()
+        rig.music.players = [{**player(), "dur": float("inf")}]
+        wait(lambda: rig.app.director.screen.name == "music", 4, "the music screen")
+        images = board.images
+        wait(lambda: board.images > images + 15, 4, "pictures in spite of the fault")
+        rig.music.players = [{}]
+        time.sleep(6)
+        assert board.casting and board.asked == [2000000], board.asked
+        assert len(config._faults) == 2, config._faults
+        rig.music.players = [player()]
+        images = board.images
+        wait(lambda: board.images > images + 15, 4, "pictures afterwards")
+        config._faults.clear()
+        return "a faulty screen and a faulty main loop: cast kept, each logged once"
+    finally:
+        rig.close()
+
+
+def test_damaged_light():
+    rig = Rig()
+    board = rig.board
+    try:
+        board.plug()
+        rig.casting()
+        wait(lambda: board.lights == [200], 3, "the brightness")
+        board.damage_light = 1
+        rig.app.director.light_level = 90
+        wait(lambda: board.lights[-1] == 90, 3, "the brightness sent again")
+        return "a damaged brightness packet is sent again"
     finally:
         rig.close()
 
@@ -375,17 +559,163 @@ def test_director():
         music.players = []
         assert run(1.2) == "music", "left too early: that would flicker"
         assert run(1) == "idle"
-        assert len(d._wipe) == 5 and d.fps == 12
-        for _ in range(5):
+        steps = 0
+        d.render()
+        while d._wipe:
+            assert d.fps == 15
             d.render()
-        assert not d._wipe
+            steps += 1
+        assert steps == 6
+        film = d.idle.scene
+        d.on_boot()
+        for _ in range(500):  # it is made ready in a thread
+            d.render()
+            if d.idle.scene != film:
+                break
+            time.sleep(0.01)
+        assert d.idle.scene != film and d._wipe, "the next film fades in too"
         hour[0] = 23
         assert d.light == d.light_level // 4
         hour[0] = 7
         assert d.light == d.light_level
     finally:
         time.monotonic = real
-    return "priority, 1.5 s hold, 60 s pause, browser entry ignored, 5-frame wipe, night dim"
+    return "priority, 1.5 s hold, 60 s pause, browser entry ignored, 7-picture fade, night dim"
+
+
+def test_next_video():
+    """The last video's picture must not stand for the next one, but a gap must not flicker."""
+    def plain(colour):
+        out = io.BytesIO()
+        Image.new("RGB", (320, 240), colour).save(out, "JPEG")
+        return out.getvalue()
+
+    browser = Browser()
+    screen = VideoScreen(browser)
+
+    def show(at, frame=None, **state):
+        if state:
+            browser.set_state({"playing": True, "site": "x.org", "dur": 0, **state})
+        if frame:
+            browser.set_frame(plain(frame))
+        r, g, b = screen.render(1000 + at).getpixel((4, 120))
+        return "red" if r > 200 and b < 60 else "blue" if b > 200 and r < 60 else "card"
+
+    assert show(0, title="First") == "card"
+    assert show(0.1, (255, 0, 0)) == "red"
+    assert show(0.2, title="Second") == "red", "a flicker between two videos"
+    assert show(1.0) == "red" and show(1.3) == "card", "an old picture stayed"
+    assert show(1.4, (0, 0, 255)) == "blue"
+    assert show(2.0, title="Third", playing=False) == "blue"
+    assert show(2.1, (255, 0, 0)) == "red", "a video opened paused"
+    assert show(2.2, (0, 0, 255)) == "blue", "jumping while paused"
+    assert show(3.1) == show(4.0) == "blue", "a pause keeps the picture"
+    assert show(4.9, title="\u25b6 Third", playing=False) == show(5.8) == show(6.7) == "blue", "same video"
+    browser.set_state({"gone": True})
+    assert show(60, title="Fourth") == "card", "an old picture after a break"
+    commands = browser.reply()["cmds"]
+    for site, x, want in (("x.org", 10, "back"), ("x.org", 310, "forward"), ("Netflix", 10, "playpause")):
+        browser.set_state({"playing": True, "title": "T", "site": site})
+        screen.on_tap(x, 100, 61)
+        commands = browser.reply()["cmds"]
+        assert commands == [want], (site, x, commands)
+    return "old pictures leave after 1 s, paused videos update, Netflix taps only pause"
+
+
+def test_long_titles():
+    """Long titles in any script are cut quickly and correctly."""
+    japanese = "".join(chr(0x4E00 + i * 37 % 5000) for i in range(300))
+    for string in (japanese[:90], "An ordinary but really rather long English title " * 4, "abc", "", "\U0001F600" * 80):
+        for limit in (5, 60, 250):
+            got = text.fit(string, 20, limit)
+            slow = string
+            if text.width(slow, 20) > limit:
+                while slow and text.width(slow + "…", 20) > limit:
+                    slow = slow[:-1]
+                slow = slow.rstrip() + "…"
+            assert got == slow, (got, slow)
+    began = time.monotonic()
+    for playing in (True, False):
+        Cinema().render(5.0, {"title": japanese, "episode": japanese[:200], "site": "Netflix", "playing": playing,
+                              "pos": 1, "dur": 2, "protected": True})
+    took = (time.monotonic() - began) / 2
+    assert took < 0.8, f"{took:.1f} s"
+    return f"300 Japanese letters: card painted in {took * 1000:.0f} ms, cuts as before"
+
+
+def test_settings():
+    path = TMP / "odd.json"
+    path.write_text(json.dumps({"http_port": 70000, "gif_dir": "~/x", "light": 900, "baud": 5, "music": 1}))
+    s = load_settings(path)
+    assert s == {**config.DEFAULTS, "gif_dir": os.path.expanduser("~/x"), "light": 255}, s
+    return "wrong values replaced, ~ understood"
+
+
+def test_sharpening():
+    """After a rough patch the still parts are sent again, once, without breaking the limits."""
+    encoder, shown = Encoder(), Image.new("RGB", (320, 240))
+    detail = Image.effect_noise((320, 240), 40).convert("RGB")
+
+    def send(picture):
+        parts = encoder.encode(picture, 2000000, 15)
+        for x, y, w, h, data in parts:
+            assert x % 16 == y % 16 == 0 and 0 < w <= 320 - x and 0 < h <= 240 - y
+            shown.paste(Image.open(io.BytesIO(data)), (x, y))
+        return sum(len(p[4]) for p in parts), len(parts)
+
+    def error():
+        difference = ImageChops.difference(shown, detail).crop((0, 64, 320, 240))
+        return sum(ImageStat.Stat(difference).mean)
+
+    encoder.quality = 34
+    send(detail)
+    before = error()
+    for i in range(400):  # a small thing moves at the top meanwhile
+        moving = detail.copy()
+        moving.paste((255, 255, i % 256), (i % 200, 8, i % 200 + 30, 38))
+        size, count = send(moving)
+        assert size <= encoder.budget(2000000, 15) * 1.4 and count <= 2
+    assert error() < before * 0.6, f"{before:.1f} -> {error():.1f}"
+    for _ in range(60):
+        size, _ = send(moving)
+    assert size == 0, "it never comes to rest"
+    return f"error of still parts {before:.1f} -> {error():.1f}, then silence"
+
+
+def test_films():
+    """Every film draws whole pictures from start to end; a faulty one is left out, not shown."""
+    for name in films.ALL:
+        film = films.load(name)
+        assert 5 <= film.LENGTH <= 30, name
+        for i in range(12):
+            t = min(i / 11 * film.LENGTH, film.LENGTH - 1 / 15)
+            picture = film.draw(t, film.LENGTH)
+            assert picture.size == (320, 240) and picture.mode == "RGB", f"{name} at {t:.2f}"
+        first = film.draw(2.0, film.LENGTH).tobytes()
+        if name != "clock":
+            film.draw(5.0, film.LENGTH)
+            assert film.draw(2.0, film.LENGTH).tobytes() == first, f"{name} remembers something"
+    folder = TMP / "no-gifs"
+    folder.mkdir()
+    idle = IdleScreen(folder, lambda: "idle", lambda: 12)
+    real, broken = films.load("coffee").draw, []
+
+    def fault(t, length):
+        broken.append(t)
+        raise ValueError("a test fault")
+
+    films.load("coffee").draw = fault
+    try:
+        idle.play("coffee", 100)
+        assert idle.render(100).size == (320, 240)
+        assert idle.scene != "coffee"
+        for i in range(40):
+            idle.next(200 + i)
+            assert idle.scene != "coffee", "the faulty film came back"
+        assert len(broken) == 1
+    finally:
+        films.load("coffee").draw = real
+    return f"{len(films.ALL)} films draw cleanly, a faulty one is skipped"
 
 
 def test_idle_and_gifs():
@@ -397,32 +727,61 @@ def test_idle_and_gifs():
     (folder / "broken.gif").write_bytes(b"GIF89a nonsense")
     claude, hour = ["idle"], [12]
     idle = IdleScreen(folder, lambda: claude[0], lambda: hour[0])
-    seen = []
-    for i in range(40):
-        idle.next(i)
-        seen.append(idle.scene if isinstance(idle.scene, str) else idle.scene.path.name)
+    films_at = idle_module.load
+    idle_module.load = lambda name: SimpleNamespace(LENGTH=10, draw=lambda t, length: Image.new("RGB", (320, 240)))
+
+    def turn(now):
+        idle.on_tap(0, 0, now)
+        end = time.monotonic() + 5
+        while idle._hurry:
+            assert time.monotonic() < end, "the next one never came"
+            assert idle.render(now), "no picture meanwhile"
+            time.sleep(0.001)
+        return idle.scene if isinstance(idle.scene, str) else idle.scene.path.name
+
+    idle.render(0)
+    idle_first = idle.scene
+    seen = [turn(i) for i in range(40)]
     gifs = [s for s in seen if "." in s]
     assert 15 <= len(gifs) <= 21, f"{len(gifs)} of 40 turns were GIFs"
     assert set(gifs) == {"good.gif", "good.webp"}
     ours = [s for s in seen if "." not in s and s != "clock"]
-    assert all(len(set(ours[i:i + 8])) == 8 for i in range(0, len(ours) - 7, 8)), "a repeat"
+    n = len(films.DAY)
+    assert len(ours) >= n
+    ours = [idle_first] + ours
+    assert all(len(set(ours[i:i + n])) == n for i in range(0, len(ours) - n + 1, n)), "a repeat"
     gif = Gif(folder / "good.gif")
     assert gif.render(0.1).getpixel((5, 5))[0] > 200
     assert gif.render(0.4).getpixel((5, 5))[1] > 200, "GIF timing"
     claude[0] = "waiting"
     idle.render(100)
-    assert idle.scene == "needs you"
+    assert idle.scene == "needs_you"
     claude[0] = "working"
     idle.render(102)
     assert idle.scene == "typing"
     claude[0], hour[0] = "idle", 23
     idle.render(110)  # notices that Claude has finished
-    night = []
-    for i in range(20):
-        idle.next(200 + i)
-        night.append(idle.scene)
+    night = [turn(200 + i) for i in range(20)]
     assert night.count("sleeping") >= 9
-    return f"{len(gifs)}/40 turns GIFs, broken one skipped, Claude and night scenes ok"
+    hour[0] = 12
+    # A big file is read while the present film goes on.
+    noise = Image.effect_noise((800, 600), 90)
+    big = [ImageChops.offset(noise, i * 9) for i in range(40)]
+    for path in folder.iterdir():
+        path.unlink()
+    big[0].save(folder / "big.gif", save_all=True, append_images=big[1:], duration=50)
+    longest, end = 0, time.monotonic() + 20
+    while getattr(getattr(idle.scene, "path", None), "name", "") != "big.gif":
+        assert time.monotonic() < end, "the big GIF never came"
+        idle.on_tap(0, 0, 300)
+        began = time.monotonic()
+        idle.render(300)
+        longest = max(longest, time.monotonic() - began)
+        time.sleep(0.005)
+    assert longest < 0.3, f"a stall of {longest:.1f} s"
+    idle_module.load = films_at
+    return (f"{len(gifs)}/40 turns GIFs, broken one skipped, Claude and night scenes ok, "
+            f"big GIF: longest wait {longest * 1000:.0f} ms")
 
 
 def test_mpris():
@@ -467,39 +826,33 @@ def test_entry_point():
         board.close()
 
 
-# These mostly sit and wait, so they run side by side, each in its own process.
-WAITING = ("silence_then_cast_wanted", "bye_and_menu", "missing_ok", "repeated_bad")
-
-
 def main():
     setup_logging()
     SCREENS.mkdir(exist_ok=True)
-    chosen = sys.argv[1:]
-    side = [] if chosen else [subprocess.Popen([sys.executable, __file__, n],
-                                               stdout=subprocess.PIPE, text=True)
-                              for n in WAITING]
-    tests = [(n, f) for n, f in globals().items()
-             if n.startswith("test_") and (n[5:] in chosen if chosen else n[5:] not in WAITING)]
-    failed, start = 0, time.monotonic()
-    for name, test in tests:
-        began = time.monotonic()
-        try:
-            note = test()
-            print(f"PASS {name[5:]:24} {time.monotonic() - began:5.1f}s  {note}", flush=True)
-        except Exception as e:
-            failed += 1
-            print(f"FAIL {name[5:]:24} {type(e).__name__}: {e} (test.py line "
-                  f"{e.__traceback__.tb_next.tb_lineno if e.__traceback__.tb_next else 0})", flush=True)
-    for proc in side:
-        print(proc.communicate(timeout=60)[0].splitlines()[0], flush=True)
-        failed += proc.returncode != 0
-    print(f"{len(tests) + len(side) - failed} passed, {failed} failed "
-          f"in {time.monotonic() - start:.0f} s")
-    if failed:
-        print(f"log and fake boards kept in {TMP}")
-    else:
+    tests = {n[5:]: f for n, f in globals().items() if n.startswith("test_")}
+    chosen = sys.argv[1:] or list(tests)
+    start = time.monotonic()
+    if len(chosen) > 1:  # most of them sit and wait, so they run side by side, each in its own process
+        def run(name):
+            done = subprocess.run([sys.executable, __file__, name], stdout=subprocess.PIPE, text=True, timeout=90)
+            print("\n".join(done.stdout.splitlines()[:1 if done.returncode == 0 else 20]), flush=True)
+            return done.returncode
+
+        with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+            failed = sum(code != 0 for code in pool.map(run, chosen))
+        print(f"{len(chosen) - failed} passed, {failed} failed in {time.monotonic() - start:.0f} s")
         shutil.rmtree(TMP, ignore_errors=True)
-    return 1 if failed else 0
+        return 1 if failed else 0
+    try:
+        note = tests[chosen[0]]()
+        print(f"PASS {chosen[0]:24} {time.monotonic() - start:5.1f}s  {note}", flush=True)
+    except Exception as e:
+        frame = e.__traceback__.tb_next
+        print(f"FAIL {chosen[0]:24} {type(e).__name__}: {e} (test.py line {frame.tb_lineno if frame else 0})\n"
+              f"log and fake boards kept in {TMP}", flush=True)
+        return 1
+    shutil.rmtree(TMP, ignore_errors=True)
+    return 0
 
 
 if __name__ == "__main__":

@@ -132,10 +132,14 @@ function pump() {
 }
 
 // Once a second ask every video tab how it is. Their answers also keep this worker awake.
+// While the agent is not there (we wait 15 s at most) nothing would come of it.
 function heartbeat() {
   if (tabs.size && !beat) {
     beat = setInterval(() => {
-      for (const port of tabs.keys()) port.postMessage({ type: 'ping' });
+      if (Date.now() < retryAt) return;
+      for (const port of tabs.keys()) {
+        try { port.postMessage({ type: 'ping' }); } catch { tabs.delete(port); }
+      }
     }, 1000);
   } else if (!tabs.size && beat) {
     clearInterval(beat);
@@ -145,8 +149,10 @@ function heartbeat() {
 
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== 'video') return;
+  let open = true;
   port.onMessage.addListener(async msg => {
     await ready;
+    if (!open) return;                                  // closed while we were starting
     if (msg.type === 'frame') { grabDone?.(port, msg); return; }
     const old = tabs.get(port);
     tabs.set(port, { state: msg.state, since: msg.since });
@@ -157,6 +163,7 @@ chrome.runtime.onConnect.addListener(port => {
     pump();
   });
   port.onDisconnect.addListener(() => {
+    open = false;
     tabs.delete(port);
     heartbeat();
     report();

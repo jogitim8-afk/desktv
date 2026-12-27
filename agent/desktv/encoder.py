@@ -3,11 +3,12 @@ import io
 
 from PIL import Image, ImageChops
 
-from .draw import H, W
 from .link import MAX_JPEG
+from .stage import H, W
 
 TILE = 16
 BEST, WORST = 86, 34
+FINE = 78               # still parts sent rougher than this are sent again when there is room
 TARGET = 10_000  # bytes per picture: leaves the board and the line some headroom
 
 
@@ -51,6 +52,7 @@ class Encoder:
     def __init__(self):
         self.shown = None
         self.quality = 72
+        self._sent = {}     # tile (column, row): the quality it was last sent with
 
     def reset(self):
         self.shown = None
@@ -64,9 +66,9 @@ class Encoder:
             boxes = [[0, 0, W, H]]
         else:
             boxes = changed_boxes(self.shown, image)
-        if not boxes:
-            return []
         budget = self.budget(baud, fps)
+        if not boxes:
+            return self._sharpen(image, boxes, budget)
         while True:
             parts = [(b[0], b[1], b[2] - b[0], b[3] - b[1], jpeg(image.crop(b), self.quality))
                      for b in boxes]
@@ -75,9 +77,44 @@ class Encoder:
                 break
             self.quality = max(5, self.quality - 12)
         self.shown = image
+        for box in boxes:
+            self._mark(box, self.quality)
         total = sum(len(p[4]) for p in parts)
         if total > budget:
             self.quality = max(WORST, self.quality - (8 if total > budget * 1.3 else 3))
         elif total < budget * 0.75:
             self.quality = min(BEST, self.quality + 3)
-        return [p for p in parts if len(p[4]) <= MAX_JPEG]
+        parts = [p for p in parts if len(p[4]) <= MAX_JPEG]
+        if len(parts) < 2 and total < budget * 0.75:
+            parts += self._sharpen(image, boxes, budget - total)
+        return parts
+
+    def _mark(self, box, quality):
+        for y in range(box[1] // TILE, box[3] // TILE):
+            for x in range(box[0] // TILE, box[2] // TILE):
+                self._sent[x, y] = quality
+
+    def _sharpen(self, image, moving, room):
+        """One more strip with a still part that went out rough, if it fits in the room left."""
+        def still(x, y):
+            return not any(b[0] <= x * TILE < b[2] and b[1] <= y * TILE < b[3] for b in moving)
+
+        rows = {}
+        for (x, y), quality in self._sent.items():
+            if quality < FINE and still(x, y):
+                rows.setdefault(y, []).append(x)
+        if not rows:
+            return []
+        y = max(rows, key=lambda row: len(rows[row]))
+        left = min(rows[y])
+        right = next((b[0] // TILE for b in sorted(moving) if b[1] <= y * TILE < b[3] and b[0] // TILE > left),
+                     W // TILE)
+        right = min(right, max(rows[y]) + 1)
+        while right > left:
+            box = (left * TILE, y * TILE, right * TILE, (y + 1) * TILE)
+            data = jpeg(image.crop(box), BEST)
+            if len(data) <= min(room, MAX_JPEG):
+                self._mark(box, BEST)
+                return [(box[0], box[1], box[2] - box[0], TILE, data)]
+            right = left + (right - left) // 2
+        return []

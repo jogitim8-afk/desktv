@@ -33,6 +33,9 @@ class FakeBoard:
         self.decode, self.watchdog = decode_ms / 1000, watchdog
         self.refuse = set()      # speeds answered with "cast no"
         self.flaky_above = None  # faster than this, packets get lost...
+        self.lose_oks = 0        # this many "ok" lines never arrive
+        self.deaf = 0            # this many @cast go unheard
+        self.damage_light = 0    # this many brightness packets arrive damaged
         self.flaky_how = "lose"  # ...silently, or answered with "bad"
         self.canvas = Image.new("RGB", (320, 240))
         self.violations = []
@@ -79,11 +82,11 @@ class FakeBoard:
             os.close(self.slave)
             self.master = self.slave = None
 
-    def menu(self):
-        """Restart into the menu."""
+    def menu(self, why=1):
+        """Restart into the menu. why: 1 RESET pressed, 3 by itself, 4 a crash."""
         with self.lock:
             self._reset()
-            self.say("menu ready, chosen desktv, touch calibrated, cast 1")
+            self.say(f"menu ready, chosen desktv, touch calibrated, reset {why}, cast 1")
 
     def say(self, line):
         with self.lock:
@@ -97,7 +100,7 @@ class FakeBoard:
     def bye(self):
         self.say("bye")
         time.sleep(0.05)
-        self.menu()
+        self.menu(3)
 
     def close(self):
         self._stop = True
@@ -124,14 +127,18 @@ class FakeBoard:
             self._accept(self._reply[1])
         if self._queue and now >= self._queue[0][0]:
             _, seq, started = self._queue.pop(0)
-            self.say(f"ok {seq} {int((now - started) * 1e6)}")
+            if self.lose_oks:
+                self.lose_oks -= 1
+            else:
+                self.say(f"ok {seq} {int((now - started) * 1e6)}")
         if self.casting and now - self._last_good > self.watchdog:
-            self.menu()
-        # Take bytes no faster than the serial line would bring them.
+            self.menu(3)
+        # Take bytes as fast as the serial line brings them: the sender sets that speed.
         if now >= self._rx_at and select.select([self.master], [], [], 0)[0]:
-            data = os.read(self.master, max(64, self.baud // 4000))
+            speed = self.agent_speed() or self.baud
+            data = os.read(self.master, max(64, speed // 4000))
             self.bytes += len(data)
-            self._rx_at = max(self._rx_at, now - 0.02) + len(data) * 10 / self.baud
+            self._rx_at = max(self._rx_at, now - 0.02) + len(data) * 10 / speed
             if self.agent_speed() == self.baud:
                 self._buffer += data
                 self._parse()
@@ -168,6 +175,9 @@ class FakeBoard:
 
     def _cast(self, baud):
         self.asked.append(baud)
+        if self.deaf:
+            self.deaf -= 1
+            return
         if baud in self.refuse or baud not in CAST_BAUDS:
             self.say("cast no")
             return
@@ -189,6 +199,10 @@ class FakeBoard:
             if self.flaky_how == "bad":
                 self.say(f"bad {seq} timeout")
             return
+        if kind == 3 and self.damage_light:
+            self.damage_light -= 1
+            self.say(f"bad {seq} crc")
+            return
         if zlib.crc32(payload) != crc:
             self.violations.append("bad crc")
             self.say(f"bad {seq} crc")
@@ -205,7 +219,7 @@ class FakeBoard:
             self.lights.append(payload[0])
         elif kind == 4 and not payload:
             self.exits += 1
-            self.menu()
+            self.menu(3)
             return
         else:
             self.violations.append(f"packet type {kind} with {len(payload)} bytes")

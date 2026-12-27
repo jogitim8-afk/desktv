@@ -20,4 +20,4 @@ The same steps. Get this project onto the PC first (clone it, or download the ZI
 
 Start the Desk TV program, then play a video. Click the green TV icon to see the status or switch it off.
 
-Copy-protected videos (Netflix, Disney+, Prime) may show no picture. On Netflix only play/pause works from the screen.
+Copy-protected videos (Netflix, Disney+, Prime) may show no picture. On Netflix the screen shows the name of the show and episode, and only play/pause works from it.

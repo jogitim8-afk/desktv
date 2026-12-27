@@ -1,11 +1,11 @@
 # Desk TV
 
-The ESP32 desk screen as a tiny cartoon TV. This computer draws every picture and
+The ESP32 desk screen as a tiny TV. This computer draws every picture and
 sends it over USB.
 
 - **Video** in the browser: shown full screen.
-- **Music**: the album cover with a spinning record.
-- **Nothing playing**: Sparky, a little orange spark, gets up to things.
+- **Music**: the album cover with its record, and Clawd listening along.
+- **Nothing playing**: short films with Clawd, the orange pet of Claude Code.
 
 ## Start
 
@@ -30,15 +30,29 @@ get it back, delete `Desk TV Agent.lnk` and rename `DeskDash Agent.lnk.off` to
 |---|---|
 | Video | left: back 10 s, middle: play/pause, right: forward 10 s |
 | Music | the three buttons, or the cover for play/pause |
-| Sparky | next scene |
-| BOOT, on music | album cover or big record |
+| Clawd | next film |
+| BOOT, on music | album cover or record player |
 | BOOT held | back to the menu |
 
-Netflix and other protected videos give no picture, so you get a popcorn card.
+Netflix and other protected videos give no picture, so you get a small cinema with
+the show's name on its screen.
 
 ## Your own animations
 
 Put `.gif` or `.webp` files in `gifs/`. They take about every other turn.
+
+## Clawd's films
+
+Each file in `agent/desktv/films/` is one film: `LENGTH` in seconds and `draw(t, length)`,
+which returns the picture at that moment. `films/__init__.py` lists them. They are made with
+`stage.py` (layers, light, glow, shadows) and `clawd.py` (the character and his poses).
+
+    agent/.venv/bin/python tools/look.py coffee sheet 3 4    # the whole film at a glance
+    agent/.venv/bin/python tools/look.py coffee strip 5 16   # 16 pictures from second 5
+    agent/.venv/bin/python tools/look.py all figures         # drawing time and size
+
+Pictures land in `build/look/`, with the colours and compression of the real screen.
+The board's own waiting screen comes from `tools/waiting.py`; build the menu after changing it.
 
 ## Settings (`agent/settings.json`, restart after changing)
 
@@ -55,4 +69,4 @@ described in `PROTOCOL.md`.
 ## Checking it without the board
 
     agent/.venv/bin/python tools/test.py    # everything, over a pretend board
-    agent/.venv/bin/python tools/demo.py    # contact sheets in build/ (needs ffmpeg)
+    agent/.venv/bin/python tools/demo.py    # music, video and cards in build/ (needs ffmpeg)

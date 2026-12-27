@@ -2,6 +2,7 @@
 import os
 import struct
 import sys
+from bisect import bisect_right
 from functools import lru_cache
 from pathlib import Path
 
@@ -72,8 +73,9 @@ def _cmap(data, cmap):
 
 
 def has(path, char):
-    code = ord(char)
-    return any(a <= code <= b for a, b in coverage(path))
+    code, ranges = ord(char), coverage(path)  # sorted, as the font format demands
+    i = bisect_right(ranges, (code, 0x110000)) - 1
+    return i >= 0 and code <= ranges[i][1]
 
 
 @lru_cache(maxsize=64)
@@ -130,21 +132,29 @@ def draw(image_or_draw, xy, text, size, fill, anchor="l", **style):
         x += f.getlength(piece)
 
 
+def _room(text, size, limit, end=""):
+    """How many letters of text, followed by end, are no wider than limit."""
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if width(text[:middle] + end, size) <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
 def fit(text, size, limit):
     """text, cut short with an ellipsis if it is wider than limit."""
     if width(text, size) <= limit:
         return text
-    while text and width(text + "…", size) > limit:
-        text = text[:-1]
-    return text.rstrip() + "…"
+    return text[:_room(text, size, limit, "…")].rstrip() + "…"
 
 
 def wrap(text, size, limit, lines=2):
     out, rest = [], text.strip()
     while rest and len(out) < lines - 1 and width(rest, size) > limit:
-        cut = len(rest)
-        while cut > 1 and width(rest[:cut], size) > limit:
-            cut -= 1
+        cut = max(1, _room(rest, size, limit))
         space = rest.rfind(" ", 0, cut + 1)
         cut = space if space > cut // 2 else cut
         out.append(rest[:cut].strip())

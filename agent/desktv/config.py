@@ -2,7 +2,9 @@
 import json
 import logging
 import logging.handlers
+import math
 import os
+import traceback
 from pathlib import Path
 
 AGENT_DIR = Path(__file__).resolve().parent.parent
@@ -20,6 +22,22 @@ DEFAULTS = {
 }
 
 log = logging.getLogger("desktv")
+_faults = set()
+
+
+def number(value, most=1e7):
+    """A number from another program as a float between 0 and most; 0 if it is none."""
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return float(min(max(value, 0), most)) if ok else 0.0
+
+
+def fault(what, error):
+    """Log an unexpected error with its place, once. Not its message: that could hold a title."""
+    frames = traceback.extract_tb(error.__traceback__)[-3:]
+    place = " < ".join(f"{Path(f.filename).name}:{f.lineno}" for f in reversed(frames))
+    if (what, place) not in _faults:
+        _faults.add((what, place))
+        log.error("%s: %s at %s", what, type(error).__name__, place)
 
 
 def cache_dir():
@@ -44,7 +62,10 @@ def load_settings(path=None):
     if settings["baud"] not in BAUDS:
         settings["baud"] = DEFAULTS["baud"]
     settings["light"] = min(255, max(1, settings["light"]))
-    settings["gif_dir"] = settings["gif_dir"] or str(ROOT / "gifs")
+    if not 1 <= settings["http_port"] <= 65535:
+        log.warning("settings: http_port must be 1-65535")
+        settings["http_port"] = DEFAULTS["http_port"]
+    settings["gif_dir"] = os.path.expanduser(settings["gif_dir"]) or str(ROOT / "gifs")
     return settings
 
 

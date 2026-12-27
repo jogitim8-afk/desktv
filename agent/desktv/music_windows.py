@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from PIL import Image
 
 from .config import log
+from .music_source import tidy
 
 # In the app ids Windows gives; Firefox's is a bare number.
 BROWSERS = ("chrome", "chromium", "msedge", "microsoftedge", "firefox", "308046b0af4a39cb",
@@ -44,7 +45,10 @@ class Cover:
             self.raw = self.image = None
         if now - self.since < ART_WINDOW and now - self.read_at >= ART_EVERY:
             self.read_at = now
-            raw = await self._read(props)
+            try:
+                raw = await asyncio.wait_for(self._read(props), 1.5)
+            except asyncio.TimeoutError:  # the song counts more than its cover
+                raw = None
             if raw and raw != self.raw:
                 self.raw, self.image = raw, await asyncio.to_thread(shrink, raw)
         return self.image
@@ -136,9 +140,9 @@ class WindowsMusic:
         if playing and updated and updated.year > 2000:  # players report only now and then
             pos += (datetime.now(timezone.utc) - updated).total_seconds()
         pos = max(pos, 0)
-        return {"playing": playing, "title": props.title, "artist": props.artist or "",
-                "album": props.album_title or "", "pos": min(pos, dur) if dur else pos,
-                "dur": dur, "art": art, "at": time.monotonic()}
+        return tidy({"playing": playing, "title": props.title, "artist": props.artist,
+                     "album": props.album_title, "pos": min(pos, dur) if dur else pos,
+                     "dur": dur, "art": art, "at": time.monotonic()})
 
     def command(self, name, cmd):
         member = {"playpause": "try_toggle_play_pause_async", "next": "try_skip_next_async",

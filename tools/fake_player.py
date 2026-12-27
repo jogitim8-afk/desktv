@@ -1,5 +1,6 @@
 """Run inside dbus-run-session: offers an MPRIS player and reads it with music_linux."""
 import asyncio
+import socket
 import sys
 import tempfile
 import time
@@ -55,18 +56,26 @@ async def main():
         art = Path(folder) / "cover art.png"
         Image.new("RGB", (500, 500), (10, 200, 30)).save(art)
         bus = await MessageBus().connect()
-        bus.export("/org/mpris/MediaPlayer2", Player(art.as_uri()))
+        offered = Player(art.as_uri())
+        bus.export("/org/mpris/MediaPlayer2", offered)
         await bus.request_name("org.mpris.MediaPlayer2.chromium.instance7")
         music = LinuxMusic(lambda: True)
         await until(lambda: music.players)
         p = music.players[0]
         assert (p["title"], p["artist"], p["pos"], p["dur"], p["playing"], p["browser"]) == \
             ("Test Song", "One, Two", 42, 180, True, True), p
-        assert p["art"].size == (320, 320)
+        await until(lambda: music.players[0]["art"])
+        assert music.players[0]["art"].size == (320, 320)
         assert p["album"] == "Test Album", p
         music.command(p["name"], "next")
         await until(lambda: pressed)
-        print("title, artist, position, file art and 'next' work over D-Bus")
+        with socket.create_server(("127.0.0.1", 0)) as silent:  # takes the call and never answers
+            offered.art = f"http://127.0.0.1:{silent.getsockname()[1]}/cover.jpg"
+            await until(lambda: music.players and not music.players[0]["art"])
+            for _ in range(120):
+                assert music.players, "the song vanished while its cover was awaited"
+                await asyncio.sleep(0.05)
+        print("title, artist, position, file art and 'next' work over D-Bus; a silent cover server hides nothing")
 
 
 asyncio.run(main())

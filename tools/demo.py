@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Contact sheets of every screen in ~/desktv/build/, plus size and speed figures.
 
-Usage: ../agent/.venv/bin/python demo.py [idle|video|music|card]
+Usage: ../agent/.venv/bin/python demo.py [video|music|card]
+Clawd's films have their own tool: look.py.
 """
-import datetime
 import io
 import math
 import random
@@ -19,9 +19,10 @@ sys.path.insert(0, str(ROOT / "agent"))
 
 from PIL import Image, ImageDraw  # noqa: E402
 
-from desktv import idle, music, scenes, text, video  # noqa: E402
-from desktv.draw import H, W, Pen, badge  # noqa: E402
+from desktv import music, text, video  # noqa: E402
+from desktv.controls import badge  # noqa: E402
 from desktv.encoder import Encoder, jpeg  # noqa: E402
+from desktv.stage import H, W, Layer  # noqa: E402
 
 BUILD = ROOT / "build"
 BAUD = 2000000
@@ -56,35 +57,13 @@ def figures(label, frames, fps):
           f"{200000 / max(average, 1):5.1f} at 2000000 (wanted {fps})")
 
 
-def idle_sheets():
-    for n, chunk in enumerate((list(scenes.ALL)[:6], list(scenes.ALL)[6:])):
-        rows = []
-        for name in chunk:
-            draw, length = scenes.ALL[name]
-            images, took = [], []
-            for part in (0.12, 0.36, 0.55, 0.74, 0.93):
-                start = time.perf_counter()
-                pen = Pen()
-                draw(pen, round(length * part, 1), length)
-                images.append(pen.finish())
-                took.append(time.perf_counter() - start)
-            rows.append((f"{name}  ({1000 * sum(took) / len(took):.0f} ms)", images))
-        sheet(f"idle{n + 1}", rows)
-    for name, (draw, length) in scenes.ALL.items():
-        frames = []
-        for i in range(int(length * idle.FPS)):
-            pen = Pen()
-            draw(pen, i / idle.FPS, length)
-            frames.append(pen.finish())
-        figures(f"idle: {name}", frames, idle.FPS)
-
-
 def fake_art():
-    pen = Pen((30, 60, 110))
-    pen.ellipse(160, 150, 110, 110, (250, 170, 60))
+    art = Layer((0, 0, 240, 240), 3)
+    art.rect(0, 0, 240, 240, (30, 60, 110))
+    art.ellipse(120, 150, 110, 110, (250, 170, 60))
     for i in range(5):
-        pen.rect((0, 160 + i * 18, 320, 168 + i * 18), (30, 60, 110))
-    return pen.finish().crop((40, 0, 280, 240))
+        art.rect(0, 160 + i * 18, 240, 168 + i * 18, (30, 60, 110))
+    return art.flat().convert("RGB")
 
 
 def music_sheet():
@@ -116,17 +95,23 @@ def music_sheet():
 
 def card_sheet():
     screen = video.VideoScreen(None)
-    info = {"title": "Stranger Things: Chapter One", "site": "netflix.com", "pos": 754,
+    info = {"title": "Stranger Things", "episode": "S1 E3 · Chapter Three: Holly, Jolly",
+            "site": "Netflix", "pos": 754,
             "dur": 2880, "playing": True}
     card = screen.title_card
     frames = [card.render(i / 8, info) for i in range(32)]
     figures("protected card", frames, 8)
-    paused = card.render(1, {**info, "playing": False, "title": "Неизвестный фильм 映画"})
+    paused = card.render(1, {**info, "playing": False, "title": "Неизвестный фильм 映画",
+                             "episode": ""})
+    long = card.render(1, {**info, "title": "The Lord of the Rings: The Rings of Power Extended",
+                           "episode": "S2 E10 · A very long episode name that does not fit here"})
+    picture = Image.effect_mandelbrot((W, H), (-2, -1.2, 1, 1.2), 40).convert("RGB")
+    screen._overlay(picture, 100, info | {"protected": False})
     icons = frames[9].copy()
     badge(icons, "", 54, 120, 34, "-10")
     badge(icons, "play", 160, 120, 34)
     badge(icons, "", 266, 120, 34, "+10")
-    sheet("card", [("protected video", [frames[0], frames[5], frames[13], paused, icons])])
+    sheet("card", [("protected video", [frames[0], frames[5], frames[13], paused, icons, long, picture])])
 
 
 def ffmpeg_clip(folder, source, extra=""):
@@ -202,7 +187,7 @@ def video_sheet():
 
 if __name__ == "__main__":
     BUILD.mkdir(exist_ok=True)
-    wanted = sys.argv[1:] or ["idle", "video", "music", "card"]
+    wanted = sys.argv[1:] or ["video", "music", "card"]
     for what in wanted:
-        {"idle": idle_sheets, "video": video_sheet, "music": music_sheet,
+        {"video": video_sheet, "music": music_sheet,
          "card": card_sheet}[what]()

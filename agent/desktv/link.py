@@ -7,6 +7,7 @@ be drawn while the last one is still on the wire.
 import json
 import os
 import queue
+import re
 import struct
 import threading
 import time
@@ -24,18 +25,28 @@ OK_TIMEOUT = 2.5     # seconds after a packet left
 REPLY_TIMEOUT = 3.0  # for "cast ok"; junk lines may come before it
 RECOVER_TIME = 8.0   # the board returns to its menu after 5 s without a good packet
 BAD_LIMIT, BAD_SPAN = 3, 10.0
+AWAY = 5.0           # after a longer break of ours the board has given up
+KNOWN_AFTER = 6.0    # a board that starts says so within this time
+RESET_REASON = re.compile(r"reset (\d+)")  # in "menu ready": why the board restarted
+RESET_BUTTON, GAVE_UP = 1, 3
 
 
 def packet(kind, seq, payload=b""):
     return struct.pack("<2sBBII", b"DC", kind, seq, len(payload), zlib.crc32(payload)) + payload
 
 
-def find_port():
+def find_ports():
     try:
         from serial.tools import list_ports
     except ImportError:
-        return None
-    return next((p.device for p in list_ports.comports() if (p.vid, p.pid) in USB_IDS), None)
+        return []
+    return [p.device for p in list_ports.comports() if (p.vid, p.pid) in USB_IDS]
+
+
+def real_time():
+    """Seconds that go on while the computer sleeps, which monotonic() doesn't do on Linux."""
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    return time.monotonic() if clock is None else time.clock_gettime(clock)
 
 
 class Link:
@@ -47,11 +58,13 @@ class Link:
         self.baud = self._remembered(baud)
         self.serial = None
         self.state = "closed"
-        self.decode_us = 0
         self.fresh = True   # the board's screen is unknown: send a whole picture
         self._seq = 0
-        self._next_scan = 0.0
+        self._next_scan, self._polled = 0.0, real_time()
         self._open_error = None
+        self._strangers = set()  # ports with some other device on them
+        self._turn = 0
+        self._recover_until = 0.0
 
     # -- remembering the speed -------------------------------------------------
 
@@ -84,8 +97,27 @@ class Link:
     def casting(self):
         return self.state == "casting"
 
+    def _choose(self):
+        """The port to try. Each one that turned out to be something else is left alone."""
+        if self.fixed_port:
+            return self.fixed_port
+        ports = find_ports()
+        self._strangers &= set(ports)  # plugged in again it gets another chance
+        ports = [p for p in ports if p not in self._strangers]
+        return ports[self._turn % len(ports)] if ports else None
+
+    def _is_stranger(self):
+        """No word since the port was opened, and there are others to try."""
+        if self._known or self.fixed_port or time.monotonic() - self._opened < KNOWN_AFTER:
+            return False
+        self._opened = time.monotonic()  # look again later, not at every turn
+        if set(find_ports()) <= self._strangers | {self.port}:
+            return False
+        self._strangers.add(self.port)
+        return True
+
     def _open(self):
-        port = self.fixed_port or find_port()
+        port = self._choose()
         if not port or (os.name == "posix" and not os.path.exists(port)):
             return
         try:
@@ -100,6 +132,7 @@ class Link:
             if type(e).__name__ != self._open_error:  # once, not every second
                 self._open_error = type(e).__name__
                 log.info("cannot open %s: %s", port, self._open_error)
+            self._turn += 1  # the next one, if there are several
             return
         self._open_error = None
         try:  # restart the board: its "menu ready" may have gone by before the port was open
@@ -107,11 +140,12 @@ class Link:
             s.rts = True
             time.sleep(0.1)
             s.rts = False
-        except OSError:  # a test port has no such wire
+        except Exception:  # a test port has no such wire; termios has an error of its own
             pass
         log.info("port %s open", port)
         self.serial, self.port, self.state = s, port, "listen"
         self._auto = True  # only the first "menu ready" after opening starts by itself
+        self._known, self._opened = False, time.monotonic()
         self._buffer = b""
         self._reset_window()
         self._queue = queue.Queue()
@@ -148,6 +182,7 @@ class Link:
         self._waiting = {}  # seq -> {"sent": time or None}
         self._pending = []  # (kind, payload) not yet inside the window
         self._bads = []
+        self._got_through = 0.0  # when the newest packet left that got its ok
 
     def close(self):
         if self.serial is None:
@@ -156,7 +191,7 @@ class Link:
         self._queue.put(None)
         try:
             self.serial.close()
-        except OSError:
+        except Exception:
             pass
         self.serial, self.state = None, "closed"
         log.info("port closed")
@@ -176,6 +211,7 @@ class Link:
         self._set_baud(MENU_BAUD)
         self.state = state
         self._deadline = time.monotonic() + RECOVER_TIME
+        self._recover_until = self._deadline if state == "recover" else 0.0
 
     # -- sending ----------------------------------------------------------------
 
@@ -221,10 +257,22 @@ class Link:
         """Handle what arrived and what is due. Returns events for the app:
         ("cast",), ("tap", x, y), ("hold", x, y), ("boot",), ("bye",)."""
         now = time.monotonic()
+        before, self._polled = self._polled, real_time()
+        away = self._polled - before
+        if self.casting and away > AWAY:
+            # The computer slept. The board is back in its menu and has stopped saying so:
+            # begin again as if it had just been plugged in.
+            log.info("back after %d s", away)
+            self.close()
+            self._next_scan = now
         if self.serial is None:
             if now >= self._next_scan:
                 self._next_scan = now + 1.0
-                self._open()
+                try:
+                    self._open()
+                except Exception as e:
+                    log.info("cannot open the port (%s)", type(e).__name__)
+                    self.close()
             return []
         events = []
         try:
@@ -238,6 +286,9 @@ class Link:
                 self._line(line.decode("ascii", "replace").strip(), events)
             self._buffer = self._buffer[-500:]
             self._timers(events)
+            if self.state == "listen" and self._is_stranger():
+                log.info("no Desk TV board on %s, trying the next port", self.port)
+                self.close()
         except Exception as e:
             log.info("board lost (%s)", type(e).__name__)
             self.close()
@@ -246,12 +297,16 @@ class Link:
     def _ask(self):
         self.state = "asked"
         self._deadline = time.monotonic() + REPLY_TIMEOUT
-        self._queue.put((f"@cast {self.baud}\n".encode(), None, self._generation))
+        # The first newline ends whatever is left of a picture, or the board would read both as one line.
+        self._queue.put((f"\n@cast {self.baud}\n".encode(), None, self._generation))
 
     def _line(self, line, events):
         # Garbage from a speed change can precede a real line, so search inside it.
         menu = "menu ready" in line
+        if menu:
+            log.info("board: %s", line[-90:])  # says why it restarted
         wanted = line.endswith("cast wanted")
+        self._known = self._known or menu or wanted
         if self.state == "listen":
             if menu:
                 auto, self._auto = self._auto, False
@@ -261,9 +316,15 @@ class Link:
                 self._auto = False
                 self._ask()
         elif self.state == "recover":
-            if menu:  # it was still casting and gave up on us: the speed is the problem
-                self._slower()
-                self._ask()
+            if menu:
+                why = RESET_REASON.search(line)
+                why = int(why[1]) if why else GAVE_UP
+                if why == RESET_BUTTON:  # the user left: stay quiet until "cast wanted"
+                    self.state = "listen"
+                    return
+                if why == GAVE_UP:  # it was still casting and heard nothing: the speed is the problem
+                    self._slower()
+                self._ask()          # after a crash or low power: just go on
             elif wanted:
                 self._ask()
         elif self.state == "asked":
@@ -271,8 +332,8 @@ class Link:
             if "cast ok" in line:
                 self._set_baud(self.baud)
                 time.sleep(0.05)
-                self.state, self.fresh, self.decode_us = "casting", True, 0
-                self._last_tx = 0.0
+                self.state, self.fresh = "casting", True
+                self._last_tx, self._last_ok = 0.0, time.monotonic()
                 self._transmit(PING)
                 log.info("casting at %d baud", self.baud)
                 events.append(("cast",))
@@ -287,8 +348,10 @@ class Link:
     def _cast_line(self, line, events):
         word, *args = line.split() or [""]
         if word == "ok" and len(args) == 2 and all(a.isdigit() for a in args):
-            if self._waiting.pop(int(args[0]), None) is not None:
-                self.decode_us = int(args[1])
+            entry = self._waiting.pop(int(args[0]), None)
+            if entry is not None:
+                self._last_ok = time.monotonic()
+                self._got_through = max(self._got_through, entry["sent"] or self._last_ok)
                 self._flush()
         elif word == "bad":
             log.info("board: %s", line[:60])
@@ -296,12 +359,7 @@ class Link:
             seq = int(args[0]) if args and args[0].isdigit() else -1
             if self._waiting.pop(seq, None) is None and self._waiting:
                 self._waiting.pop(next(iter(self._waiting)))
-            now = time.monotonic()
-            self._bads = [t for t in self._bads if now - t < BAD_SPAN] + [now]
-            if len(self._bads) >= BAD_LIMIT:
-                self._trouble("too many damaged packets")
-            else:
-                self._flush()
+            self._damaged()
         elif word in ("tap", "hold") and len(args) == 2 and all(a.isdigit() for a in args):
             events.append((word, int(args[0]), int(args[1])))
         elif line == "boot":
@@ -316,6 +374,15 @@ class Link:
             self._to_listen()
             self._ask()
 
+    def _damaged(self):
+        """A packet was lost. A few are no problem: a whole picture follows."""
+        now = time.monotonic()
+        self._bads = [t for t in self._bads if now - t < BAD_SPAN] + [now]
+        if len(self._bads) >= BAD_LIMIT:
+            self._trouble("too many damaged packets")
+        else:
+            self._flush()
+
     def _trouble(self, why):
         log.info("link trouble: %s", why)
         self._to_listen("recover")
@@ -323,9 +390,19 @@ class Link:
     def _timers(self, events):
         now = time.monotonic()
         if self.state in ("asked", "recover") and now > self._deadline:
-            self.state = "listen"
+            # After a crash the board repeats its line, so a lost request can be made again.
+            self.state = "recover" if now < self._recover_until else "listen"
+            self._deadline = self._recover_until
         elif self.state == "casting":
-            if any(e["sent"] and now - e["sent"] > OK_TIMEOUT for e in self._waiting.values()):
+            late = [q for q, e in self._waiting.items() if e["sent"] and now - e["sent"] > OK_TIMEOUT]
+            lost = [q for q in late if self._waiting[q]["sent"] < self._got_through]
+            if late and now - self._last_ok > OK_TIMEOUT:
                 self._trouble("no ok")
-            elif not self._pending and not self._waiting and now - self._last_tx > 0.8:
+            elif lost:  # a later one got through: only this packet or its ok was lost
+                log.info("no ok for one packet")
+                self.fresh = True
+                for q in lost:
+                    del self._waiting[q]
+                self._damaged()
+            elif not self._pending and len(self._waiting) < WINDOW and now - self._last_tx > 0.8:
                 self._transmit(PING)
