@@ -4,6 +4,7 @@ import logging
 import logging.handlers
 import math
 import os
+import time
 import traceback
 from pathlib import Path
 
@@ -38,6 +39,12 @@ def fault(what, error):
     if (what, place) not in _faults:
         _faults.add((what, place))
         log.error("%s: %s at %s", what, type(error).__name__, place)
+
+
+def clock():
+    """Seconds for everything that moves. On Windows monotonic() only ticks every 15.6 ms,
+    which makes an even beat impossible; elsewhere the two are the same clock."""
+    return time.perf_counter() if os.name == "nt" else time.monotonic()
 
 
 def cache_dir():

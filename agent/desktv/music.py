@@ -1,17 +1,19 @@
 """The music screen: the album cover with its record sliding out, Clawd listening next to it,
 or (BOOT) a record player wearing the cover as its label. Without a cover: the record player."""
 import colorsys
+import functools
 import math
-import time
 
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 from . import text
 from .clawd import CLAY, Clawd
+from .config import clock
 from .controls import WHITE, bar, clock_time, icon
 from .stage import H, W, Layer, clamp, ease, glow, gradient, mix, put, shadow
 
-TURN_STEPS = 24                              # poses in one turn of the record
+TURN_STEPS = 96                              # poses in one turn of the record
+TURN_TIME, PULL_TIME = 2.0, 0.75             # seconds for one turn, and to come out of its sleeve
 BUTTONS = (("prev", 54), ("play", 160), ("next", 266))  # centres; each 90 wide
 FLOOR = 137                                  # where the cover and Clawd stand
 SIDE, COVER_X, COVER_Y = 122, 16, 14
@@ -91,7 +93,7 @@ def record(radius, hole=0.36):
 
 
 def label_poses(art, accent, radius):
-    """The paper label in the middle of the record, once for every step of a turn."""
+    """The paper label in the middle of the record: a function that turns it to one of its poses."""
     size = radius * 8
     if art is None:
         face = Image.new("RGB", (size, size), (238, 226, 204))
@@ -113,12 +115,12 @@ def label_poses(art, accent, radius):
     d.ellipse((4, 4, size - 5, size - 5), outline=mix(accent, (0, 0, 0), 0.35), width=5)
     mask = Image.new("L", face.size, 0)
     ImageDraw.Draw(mask).ellipse((2, 2, size - 3, size - 3), 255)
-    out = []
-    for i in range(TURN_STEPS):
-        pose = face.rotate(-i * 360 / TURN_STEPS, Image.BICUBIC)
-        pose.putalpha(mask)
-        out.append(pose.reduce(4))
-    return out
+    @functools.lru_cache(maxsize=TURN_STEPS)
+    def pose(i):  # made when first needed: all at once would hold up the screen
+        turned = face.rotate(-i * 360 / TURN_STEPS, Image.BICUBIC)
+        turned.putalpha(mask)
+        return turned.reduce(4)
+    return pose
 
 
 def sleeve(art):
@@ -195,7 +197,7 @@ def tonearm(down, accent):
 
 class MusicScreen:
     name = "music"
-    fps = 12
+    fps = 60              # as many as the line takes
 
     def __init__(self, command):
         self.command = command  # command("prev" | "playpause" | "next")
@@ -203,8 +205,8 @@ class MusicScreen:
                      "art": None, "at": 0}
         self._track = None
         self._pressed, self._pressed_until = None, 0.0
-        self._last_step = 0
-        self._turn = 0
+        self._now = 0.0       # the moment of the last picture
+        self._turn = 0.0      # 0..1, how far the record has turned
         self.big_cover = True
         self._out = 0.0       # 0..1, how far the record has slid out and Clawd has woken up
 
@@ -213,7 +215,7 @@ class MusicScreen:
         track = (info["title"], info["artist"], info.get("album"), id(info["art"]))
         if track != self._track:
             self._track = track
-            self._since = time.monotonic()
+            self._since = clock()
             self._build(info)
 
     def _build(self, info):
@@ -261,7 +263,7 @@ class MusicScreen:
         put(image, self.cover, COVER_X, COVER_Y)
 
     def _label(self, image, x, y):
-        label = self.labels[self._turn]
+        label = self.labels(int(self._turn * TURN_STEPS) % TURN_STEPS)
         put(image, label, x - label.width // 2, y - label.height // 2)
 
     def _listener(self, image, now, playing):
@@ -348,12 +350,11 @@ class MusicScreen:
 
     def render(self, now):
         info, playing = self.info, self.info["playing"]
-        step = int(now * self.fps)
-        moved = min(1, max(0, step - self._last_step))
-        self._last_step = step
+        passed = min(0.13, max(0.0, now - self._now))  # after a hold-up it goes on where it was
+        self._now = now
         if playing:
-            self._turn = (self._turn + moved) % TURN_STEPS
-        self._out = clamp(self._out + (1 if playing else -1) * moved / 9)
+            self._turn = (self._turn + passed / TURN_TIME) % 1
+        self._out = clamp(self._out + (1 if playing else -1) * passed / PULL_TIME)
         image = self.base.copy()
         if self.cover:
             self._record(image, playing)

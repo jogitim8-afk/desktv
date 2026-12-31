@@ -12,6 +12,11 @@ FINE = 78               # still parts sent rougher than this are sent again when
 TARGET = 10_000  # bytes per picture: leaves the board and the line some headroom
 
 
+def on_line(size, baud):
+    """Seconds that a picture is under way, measured: the USB chip adds its own time to every byte."""
+    return 0.003 + size * (10 / baud + 1.56e-6)
+
+
 def jpeg(image, quality):
     out = io.BytesIO()
     image.save(out, "JPEG", quality=quality, subsampling=2, optimize=True)
@@ -58,7 +63,7 @@ class Encoder:
         self.shown = None
 
     def budget(self, baud, fps):
-        return min(TARGET, baud / 10 / fps * 0.85)
+        return min(TARGET, (0.92 / fps - on_line(0, baud)) / (on_line(1, baud) - on_line(0, baud)))
 
     def encode(self, image, baud, fps):
         """[(x, y, w, h, jpeg)] that bring the board's picture up to `image`."""

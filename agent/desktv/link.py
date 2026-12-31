@@ -15,10 +15,12 @@ import zlib
 
 from .config import BAUDS, FALLBACK, cache_dir, log
 
-CHUNK = 512           # bytes written at a time
+# Bytes written at a time. On Windows a whole packet: its driver goes on by itself, so a busy
+# computer can't leave a gap in the middle of a picture, and a write there can be cut off halfway.
+CHUNK = 65536 if os.name == "nt" else 512
 MENU_BAUD = 115200
 USB_IDS = {(0x1A86, 0x7523), (0x1A86, 0x55D4), (0x10C4, 0xEA60), (0x303A, 0x1001)}
-PING, IMAGE, LIGHT, EXIT = 1, 2, 3, 4
+PING, IMAGE, LIGHT, EXIT, CREATE, DATA, FINISH, PLAY, LIST = range(1, 10)
 WINDOW = 2
 MAX_JPEG = 30000
 OK_TIMEOUT = 2.5     # seconds after a packet left
@@ -29,6 +31,9 @@ AWAY = 5.0           # after a longer break of ours the board has given up
 KNOWN_AFTER = 6.0    # a board that starts says so within this time
 RESET_REASON = re.compile(r"reset (\d+)")  # in "menu ready": why the board restarted
 RESET_BUTTON, GAVE_UP = 1, 3
+PROVEN = 20          # this many "ok" in one cast: the speed itself works
+HICCUPS, HICCUP_SPAN = 3, 600.0  # so many silences within this time and it doesn't after all
+RETRY_AFTER = 86400  # a lowered speed gets another chance after a day
 
 
 def packet(kind, seq, payload=b""):
@@ -56,9 +61,16 @@ class Link:
         self.fixed_port = port
         self.wanted_baud = baud
         self.baud = self._remembered(baud)
+        self._oks = 0         # in this cast
+        self._hiccups = []    # when a cast that worked went silent
+        self._blame = False   # the speed is why the last cast failed
         self.serial = None
         self.state = "closed"
         self.fresh = True   # the board's screen is unknown: send a whole picture
+        self.films = {}     # on the board's memory card: name -> (pictures/s, pictures, stamp)
+        self.card = ""      # "ok", "none", "?" = asked, or empty if this board knows no films
+        self._listing = {}
+        self._list_seq, self._card_there = None, False
         self._seq = 0
         self._next_scan, self._polled = 0.0, real_time()
         self._open_error = None
@@ -71,9 +83,10 @@ class Link:
     def _remembered(self, wanted):
         try:
             saved = json.loads((cache_dir() / "desktv-state.json").read_text())
-            if saved["setting"] == wanted and saved["baud"] in BAUDS:
+            age = time.time() - saved.get("since", 0)  # older versions didn't write it
+            if saved["setting"] == wanted and saved["baud"] in BAUDS and 0 <= age < RETRY_AFTER:
                 return min(saved["baud"], wanted)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
         return wanted
 
@@ -86,7 +99,7 @@ class Link:
         try:
             cache_dir().mkdir(parents=True, exist_ok=True)
             (cache_dir() / "desktv-state.json").write_text(
-                json.dumps({"setting": self.wanted_baud, "baud": self.baud}))
+                json.dumps({"setting": self.wanted_baud, "baud": self.baud, "since": int(time.time())}))
         except OSError:
             log.warning("could not save the speed")
         return True
@@ -204,6 +217,8 @@ class Link:
         """Stop talking at once and listen at menu speed."""
         self._reset_window()
         try:
+            if os.name == "nt":
+                self.serial.reset_output_buffer()  # cuts off the write that is going on
             with self._writing:  # the writer is between pieces and will not send another
                 self.serial.reset_output_buffer()
         except Exception:
@@ -221,6 +236,7 @@ class Link:
         self._waiting[self._seq] = entry
         self._last_tx = time.monotonic()
         self._queue.put((packet(kind, self._seq, payload), entry, self._generation))
+        return self._seq
 
     def _flush(self):
         while self._pending and len(self._waiting) < WINDOW:
@@ -240,6 +256,16 @@ class Link:
             self._pending.append((LIGHT, bytes([value])))
             self._flush()
 
+    def look(self):
+        """Asks what is on the board's card. `card` is "?" until the whole answer is there."""
+        self.card, self._listing, self._list_seq = "?", {}, self._transmit(LIST, b"?")
+
+    def play(self, name):
+        """The board shows this film from its card. ("done", late pictures) follows at its end."""
+        if self.casting:
+            self._pending.append((PLAY, name.encode()))
+            self._flush()
+
     def leave(self):
         """Send the board back to its menu (used when the agent stops)."""
         if not self.casting:
@@ -255,7 +281,7 @@ class Link:
 
     def poll(self):
         """Handle what arrived and what is due. Returns events for the app:
-        ("cast",), ("tap", x, y), ("hold", x, y), ("boot",), ("bye",)."""
+        ("cast",), ("tap", x, y), ("hold", x, y), ("boot",), ("bye",), ("done", late pictures)."""
         now = time.monotonic()
         before, self._polled = self._polled, real_time()
         away = self._polled - before
@@ -314,6 +340,7 @@ class Link:
                     self._ask()
             elif wanted:
                 self._auto = False
+                self.baud = max(self.baud, self._remembered(self.wanted_baud))
                 self._ask()
         elif self.state == "recover":
             if menu:
@@ -322,7 +349,7 @@ class Link:
                 if why == RESET_BUTTON:  # the user left: stay quiet until "cast wanted"
                     self.state = "listen"
                     return
-                if why == GAVE_UP:  # it was still casting and heard nothing: the speed is the problem
+                if why == GAVE_UP and self._blame:  # it was still casting, but heard nothing good
                     self._slower()
                 self._ask()          # after a crash or low power: just go on
             elif wanted:
@@ -333,8 +360,11 @@ class Link:
                 self._set_baud(self.baud)
                 time.sleep(0.05)
                 self.state, self.fresh = "casting", True
-                self._last_tx, self._last_ok = 0.0, time.monotonic()
+                self._last_tx, self._last_ok, self._oks = 0.0, time.monotonic(), 0
                 self._transmit(PING)
+                self.films, self.card = {}, ""
+                if "films" in line:
+                    self.look()
                 log.info("casting at %d baud", self.baud)
                 events.append(("cast",))
             elif line.endswith("cast no"):
@@ -349,17 +379,35 @@ class Link:
         word, *args = line.split() or [""]
         if word == "ok" and len(args) == 2 and all(a.isdigit() for a in args):
             entry = self._waiting.pop(int(args[0]), None)
+            if int(args[0]) == self._list_seq and self.card == "?":
+                self.films, self._list_seq = self._listing, None
+                self.card = "ok" if self._card_there else "none"
             if entry is not None:
                 self._last_ok = time.monotonic()
+                self._oks += 1
+                self._bads = [b for b in self._bads if b[1] != "timeout"]  # a pause, and it is over
                 self._got_through = max(self._got_through, entry["sent"] or self._last_ok)
                 self._flush()
+        elif word == "card" and args:
+            self._card_there = args[0] == "ok"
+        elif word == "film" and len(args) == 4 and all(a.isdigit() for a in args[1:]):
+            self._listing[args[0]] = tuple(int(a) for a in args[1:])
+        elif word == "done":
+            events.append(("done", int(args[0]) if args and args[0].isdigit() else 0))
+        elif word == "bad" and args[1:] and args[1] in ("film", "card", "memory"):
+            log.info("board: %s", line[:60])  # it understood, but can't
+            self._waiting.pop(int(args[0]) if args[0].isdigit() else -1, None)
+            self.films, self.card = {}, "none"  # better pictures from here than nothing
+            self._flush()
         elif word == "bad":
+            if self.card == "?":  # do without
+                self.card = ""
             log.info("board: %s", line[:60])
             self.fresh = True
             seq = int(args[0]) if args and args[0].isdigit() else -1
             if self._waiting.pop(seq, None) is None and self._waiting:
                 self._waiting.pop(next(iter(self._waiting)))
-            self._damaged()
+            self._damaged(args[1] if len(args) > 1 else "")
         elif word in ("tap", "hold") and len(args) == 2 and all(a.isdigit() for a in args):
             events.append((word, int(args[0]), int(args[1])))
         elif line == "boot":
@@ -374,17 +422,26 @@ class Link:
             self._to_listen()
             self._ask()
 
-    def _damaged(self):
+    def _damaged(self, why=""):
         """A packet was lost. A few are no problem: a whole picture follows."""
         now = time.monotonic()
-        self._bads = [t for t in self._bads if now - t < BAD_SPAN] + [now]
+        self._bads = [b for b in self._bads if now - b[0] < BAD_SPAN] + [(now, why)]
         if len(self._bads) >= BAD_LIMIT:
-            self._trouble("too many damaged packets")
+            self._trouble("too many damaged packets", any(b[1] != "timeout" for b in self._bads))
         else:
             self._flush()
 
-    def _trouble(self, why):
-        log.info("link trouble: %s", why)
+    def _trouble(self, why, garbled=False):
+        """End this cast. Silence after many good packets says nothing about the speed (this
+        computer or its USB stood still): only garbled packets, a speed that never worked or
+        silence again and again do."""
+        now = time.monotonic()
+        self._hiccups = [t for t in self._hiccups if now - t < HICCUP_SPAN] + [now]
+        self._blame = garbled or self._oks < PROVEN or len(self._hiccups) >= HICCUPS
+        if self._blame:
+            self._hiccups = []
+        log.info("link trouble: %s after %d good packets (%d waiting, last ok %.1f s ago)",
+                 why, self._oks, len(self._waiting), now - self._last_ok)
         self._to_listen("recover")
 
     def _timers(self, events):

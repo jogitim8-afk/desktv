@@ -27,7 +27,7 @@ tempfile.tempdir = str(TMP)  # the fake boards live in here too
 from PIL import Image, ImageChops, ImageStat  # noqa: E402
 
 from desktv import config, idle as idle_module, link as link_module, text  # noqa: E402
-from desktv.app import App  # noqa: E402
+from desktv.app import MOST, App  # noqa: E402
 from desktv.cinema import Cinema  # noqa: E402
 from desktv.config import load_settings, setup_logging  # noqa: E402
 from desktv.director import Director  # noqa: E402
@@ -327,7 +327,8 @@ def test_crash_is_not_a_lost_ok():
             board.menu(4)
             crashed = time.monotonic()
             wait(lambda: link.state == "recover", 5, "noticing the crash")
-            late = [k for at, k in pictures if at > crashed + 0.3 and k == link_module.IMAGE]
+            # What the window still allows may go at the next slot of a slow film, but no more later.
+            late = [k for at, k in pictures if at > crashed + 1.5 and k == link_module.IMAGE]
             assert not late, f"{len(late)} pictures sent to the menu"
             board.menu(4)
         return "3 crashes: no picture went to the menu"
@@ -480,6 +481,63 @@ def test_repeated_bad():
     return "repeated 'bad' above 921600: stepped 2000000 -> 1500000 -> 921600"
 
 
+def test_silence_keeps_speed():
+    """A cast that worked and goes silent: this computer stood still, the speed is fine."""
+    rig = Rig()
+    board, link = rig.board, rig.app.link
+    try:
+        board.plug()
+        rig.casting()
+        for n in range(1, 4):
+            wait(lambda: link._oks > link_module.PROVEN, 15, "enough good packets")
+            board.lose_oks = 2
+            wait(lambda: link.state == "recover", 8, "noticing the silence")
+            board.lose_oks = 0
+            wait(lambda: len(board.asked) == n + 1, 9, "asking again")
+            rig.casting()
+        assert board.asked == [2000000, 2000000, 2000000, 1500000], board.asked
+        return "silent twice: speed kept; a third time soon after: one step down"
+    finally:
+        rig.close()
+
+
+def test_pauses_keep_cast():
+    """Pictures cut off by a busy computer, with good ones in between, are no reason to stop."""
+    rig = Rig()
+    board = rig.board
+    try:
+        board.plug()
+        rig.casting()
+        for _ in range(6):
+            time.sleep(0.6)
+            board.cut = 1
+        time.sleep(1)
+        assert board.casting and board.asked == [2000000], board.asked
+        return "6 pauses in 4 s: cast and speed kept"
+    finally:
+        rig.close()
+
+
+def test_speed_comes_back():
+    """A lowered speed is remembered for a day, then the top one is tried again."""
+    state = TMP / "cache" / "desktv-state.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+
+    def start(**more):
+        state.write_text(json.dumps({"setting": 2000000, "baud": 460800, **more}))
+        return link_module.Link("none").baud
+
+    now = int(time.time())
+    assert start(since=now - 3600) == 460800
+    assert start(since=now - 90000) == 2000000
+    assert start(since=now + 9999) == 2000000, "a clock that was set back"
+    assert start() == 2000000, "a file from before this was written down"
+    state.write_text("[1]")
+    assert link_module.Link("none").baud == 2000000
+    state.unlink()
+    return "kept for a day, then tried again; odd files ignored"
+
+
 def test_junk_http():
     rig = Rig()
     try:
@@ -562,7 +620,7 @@ def test_director():
         steps = 0
         d.render()
         while d._wipe:
-            assert d.fps == 15
+            assert d.fps == d.rate == 15
             d.render()
             steps += 1
         assert steps == 6
@@ -580,7 +638,119 @@ def test_director():
         assert d.light == d.light_level
     finally:
         time.monotonic = real
-    return "priority, 1.5 s hold, 60 s pause, browser entry ignored, 7-picture fade, night dim"
+    return "priority, 1.5 s hold, 60 s pause, browser entry ignored, half-second fade, night dim"
+
+
+def test_even_beat():
+    """Films move on by the same step for every picture, and the pictures arrive evenly."""
+    rig = Rig()
+    board, idle = rig.board, rig.app.director.idle
+    idle_module.load = lambda name: SimpleNamespace(LENGTH=60, draw=drawn)
+    moments = []
+
+    def drawn(t, length):
+        moments.append(t)
+        time.sleep(0.09 if len(moments) % 40 == 39 else 0.015)  # now and then a slow one
+        picture = Image.new("RGB", (320, 240), (40, 60, 90))
+        picture.paste((255, 200, 80), (int(t * 60) % 280, 100, int(t * 60) % 280 + 40, 140))
+        return picture
+
+    try:
+        board.decode = 0.02
+        board.plug()
+        rig.casting()
+        wait(lambda: len(moments) > 20, 5, "the film")
+        arrived, taken = [], board._image
+
+        def arrival(payload):
+            arrived.append(time.monotonic())
+            return taken(payload)
+
+        board._image = arrival
+        first = len(moments)
+        time.sleep(6)
+        steps = [b - a for a, b in zip(moments[first:], moments[first + 1:])]
+        gaps = sorted(b - a for a, b in zip(arrived, arrived[1:]))
+        uneven = sum(abs(s - 1 / MOST) > 0.003 for s in steps)
+        assert len(steps) > 6 * MOST * 0.85, f"only {len(steps)} pictures in 6 s"
+        assert uneven <= 1, f"{uneven} of {len(steps)} steps were uneven"
+        low, high = gaps[len(gaps) // 20], gaps[len(gaps) * 19 // 20]
+        assert high < 2 / MOST, f"gaps {low * 1000:.0f}-{high * 1000:.0f} ms"
+        return (f"{len(steps) / 6:.1f} pictures/s, {uneven} of {len(steps)} steps uneven, "
+                f"90% of the gaps {low * 1000:.0f}-{high * 1000:.0f} ms")
+    finally:
+        rig.close()
+
+
+def test_board_films():
+    """Films on the board's card are played there; everything else still comes from here."""
+    from desktv import clips
+    rig = Rig()
+    board, idle, claude = rig.board, rig.app.director.idle, ["idle"]
+    idle.claude = lambda: claude[0]
+    held = {n: (30, 60, clips.stamp(n)) for n in films.ALL if n not in ("clock", "coffee")}
+    board.films = {**held, "coffee": (30, 60, 12345)}  # that one is from an older version
+    idle._bag[:] = ["coffee"] + [n for n in films.DAY if n != "coffee"]  # what is drawn here comes last
+    idle._failed.add("clock")
+    try:
+        board.plug()
+        rig.casting()
+        wait(lambda: len(board.played) >= 3, 12, "three films")
+        assert board.images == 0, f"{board.images} pictures sent as well"
+        assert idle.held.keys() == held.keys(), set(held) ^ set(idle.held)
+        names = [n for _, n in board.played]
+        assert len(set(names)) == len(names), f"a repeat: {names}"
+        gaps = [b[0] - a[0] - 2 for a, b in zip(board.played, board.played[1:])]
+        assert max(gaps) < 0.15, f"{max(gaps):.2f} s between two films"
+        count = len(board.played)
+        board.say("tap 100 100")
+        wait(lambda: len(board.played) > count, 0.5, "the next film after a tap")
+        claude[0] = "waiting"
+        wait(lambda: board.played[-1][1] == "needs_you", 2, "the film for a waiting Claude")
+        count = len(board.played)
+        wait(lambda: len(board.played) > count, 4, "it to be shown again")
+        assert board.played[-1][1] == "needs_you"
+        claude[0] = "idle"
+        rig.music.players = [player()]
+        wait(lambda: board.images > 10, 4, "the music screen")
+        assert rig.app.director.screen.name == "music" and board.canvas.getbbox()
+        count, rig.music.players = len(board.played), []
+        wait(lambda: len(board.played) > count, 5, "films after the music")
+        idle._failed.discard("clock")
+        idle.play("clock", rig.app.director.clock())  # drawn here, as the board has no clock
+        images = board.images
+        wait(lambda: board.images > images + 10, 3, "the clock")
+        assert idle.scene == "clock"
+        # A card that can't be read any more: every film is over at once.
+        board.film_time = 0.01
+        images = board.images
+        board.say("tap 100 100")
+        wait(lambda: board.images > images + 20, 5, "pictures from here instead")
+        assert not idle.held
+        return f"{len(board.played)} films played by the board, longest gap {max(gaps) * 1000:.0f} ms; music, clock, a broken card ok"
+    finally:
+        rig.close()
+
+
+def test_recording():
+    """A film's file gives the same pictures back, and no picture asks too much of the board."""
+    from desktv import clips
+    real = clips.load
+    clips.load = lambda name: SimpleNamespace(LENGTH=1.5, draw=films.load("typing").draw)
+    path = TMP / "typing.film"
+    try:
+        count, size, slowest = clips.record("typing", path)
+    finally:
+        clips.load = real
+    assert clips.header(path) == (clips.FPS, count, clips.stamp("typing"), True) and count == 45
+    assert slowest < 1000 / clips.FPS, f"{slowest:.1f} ms"
+    assert size % 512 == 0
+    worst = 0
+    for k, shown in enumerate(clips.pictures(path)):
+        difference = ImageChops.difference(shown, films.load("typing").draw(k / clips.FPS, 1.5))
+        worst = max(worst, sum(ImageStat.Stat(difference).mean) / 3)
+    assert k == count - 1 and worst < 4, f"{worst:.1f}"
+    return f"{count} pictures, {size // count} B each, slowest {slowest:.0f} ms, worst error {worst:.1f} of 255"
 
 
 def test_next_video():
@@ -688,7 +858,7 @@ def test_films():
         film = films.load(name)
         assert 5 <= film.LENGTH <= 30, name
         for i in range(12):
-            t = min(i / 11 * film.LENGTH, film.LENGTH - 1 / 15)
+            t = min(i / 11 * film.LENGTH, film.LENGTH - 1 / 24)
             picture = film.draw(t, film.LENGTH)
             assert picture.size == (320, 240) and picture.mode == "RGB", f"{name} at {t:.2f}"
         first = film.draw(2.0, film.LENGTH).tobytes()

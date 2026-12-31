@@ -37,6 +37,16 @@ get it back, delete `Desk TV Agent.lnk` and rename `DeskDash Agent.lnk.off` to
 Netflix and other protected videos give no picture, so you get a small cinema with
 the show's name on its screen.
 
+## Clawd without a computer
+
+The board plays the films from a memory card (FAT32 or exFAT; other files on it are left alone), at
+30 pictures a second. With a computer it does the same, and the agent only says which film.
+Stop the agent, then record the films and put them on the card in the board:
+
+    agent/.venv/bin/python tools/card.py
+
+Run it again after changing a film. The clock film needs the computer's time, so it is not on the card.
+
 ## Your own animations
 
 Put `.gif` or `.webp` files in `gifs/`. They take about every other turn.
@@ -56,8 +66,8 @@ The board's own waiting screen comes from `tools/waiting.py`; build the menu aft
 
 ## Settings (`agent/settings.json`, restart after changing)
 
-- `baud`: top speed. If it fails the agent steps down and remembers. To try the
-  top speed again, delete `~/.cache/desktv-state.json`.
+- `baud`: top speed. If it fails the agent steps down, and tries the top speed again
+  after a day. To try it sooner, delete `~/.cache/desktv-state.json`.
 - `light`: brightness, 1-255. A quarter of it from 23:00 to 7:00 when idle.
 - `music`, `gif_dir`, `port` (empty = find the board), `http_port`.
 

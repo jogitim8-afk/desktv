@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from PIL import Image
 
-from .config import log
+from .config import clock, log
 from .music_source import tidy
 
 # In the app ids Windows gives; Firefox's is a bare number.
@@ -142,7 +142,7 @@ class WindowsMusic:
         pos = max(pos, 0)
         return tidy({"playing": playing, "title": props.title, "artist": props.artist,
                      "album": props.album_title, "pos": min(pos, dur) if dur else pos,
-                     "dur": dur, "art": art, "at": time.monotonic()})
+                     "dur": dur, "art": art, "at": clock()})
 
     def command(self, name, cmd):
         member = {"playpause": "try_toggle_play_pause_async", "next": "try_skip_next_async",

@@ -37,6 +37,11 @@ class FakeBoard:
         self.deaf = 0            # this many @cast go unheard
         self.damage_light = 0    # this many brightness packets arrive damaged
         self.flaky_how = "lose"  # ...silently, or answered with "bad"
+        self.cut = 0             # this many pictures arrive with a gap in the middle
+        self.films = None        # on its card: name -> (pictures/s, pictures, stamp). None: an older menu
+        self.film_time = 1.0     # how long a film takes, in parts of its real length
+        self.played = []         # (when, name)
+        self._film = None        # (when it ends)
         self.canvas = Image.new("RGB", (320, 240))
         self.violations = []
         self.bytes = 0           # everything the agent ever wrote
@@ -56,6 +61,7 @@ class FakeBoard:
         self._buffer, self._rx_at, self._queue, self._done_at = b"", 0.0, [], 0.0
         self._last_good = 0.0
         self._reply = None  # (when, speed) of a "cast ok" still to be sent
+        self._film = None
 
     # -- what a test does to the board ------------------------------------------
 
@@ -131,6 +137,9 @@ class FakeBoard:
                 self.lose_oks -= 1
             else:
                 self.say(f"ok {seq} {int((now - started) * 1e6)}")
+        if self._film and now >= self._film:
+            self._film = None
+            self.say("done 0")
         if self.casting and now - self._last_good > self.watchdog:
             self.menu(3)
         # Take bytes as fast as the serial line brings them: the sender sets that speed.
@@ -187,7 +196,7 @@ class FakeBoard:
 
     def _accept(self, baud):
         self._reply = None
-        self.say(f"cast ok {baud}")
+        self.say(f"cast ok {baud}" + (" films" if self.films is not None else ""))
         self.baud, self.casting, self._buffer = baud, True, b""
         self._last_good = time.monotonic()
 
@@ -203,6 +212,10 @@ class FakeBoard:
             self.damage_light -= 1
             self.say(f"bad {seq} crc")
             return
+        if kind == 2 and self.cut:
+            self.cut -= 1
+            self.say(f"bad {seq} timeout")
+            return
         if zlib.crc32(payload) != crc:
             self.violations.append("bad crc")
             self.say(f"bad {seq} crc")
@@ -210,7 +223,20 @@ class FakeBoard:
         self._last_good = now
         if kind == 1 and not payload:
             self.pings += 1
+        elif kind == 9 and payload and self.films is not None:
+            self.say("card ok 60000")
+            for name, film in self.films.items():
+                self.say("film %s %d %d %d" % (name, *film))
+        elif kind == 8 and self.films is not None:
+            name = payload.decode()
+            if name not in self.films:
+                self.say(f"bad {seq} film")
+                return
+            fps, count, _ = self.films[name]
+            self.played.append((now, name))
+            self._film = now + count / fps * self.film_time
         elif kind == 2:
+            self._film = None
             reason = self._image(payload)
             if reason:
                 self.say(f"bad {seq} {reason}")

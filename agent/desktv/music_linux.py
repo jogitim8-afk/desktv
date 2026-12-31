@@ -9,7 +9,7 @@ import urllib.request
 
 from PIL import Image
 
-from .config import log, number
+from .config import clock, log, number
 from .music_source import tidy
 
 PREFIX = "org.mpris.MediaPlayer2."
@@ -114,7 +114,7 @@ class LinuxMusic:
                 "album": meta.get("xesam:album"),
                 "pos": number(props.get("Position"), 1e18) / 1e6,
                 "dur": number(meta.get("mpris:length"), 1e18) / 1e6,
-                "art": self._art_for(str(meta.get("mpris:artUrl") or "")), "at": time.monotonic(),
+                "art": self._art_for(str(meta.get("mpris:artUrl") or "")), "at": clock(),
                 "browser": any(b in name[len(PREFIX):].lower() for b in BROWSERS)})
         except Exception:
             return None

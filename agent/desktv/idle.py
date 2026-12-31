@@ -13,7 +13,7 @@ from .config import log
 from .films import ALL, DAY, load
 from .stage import H, W
 
-FPS = 15
+FPS = 60                # as many as the line takes: a film can be drawn at any moment
 EARLY = 3.0             # seconds before the end the next one is made ready
 MAX_PIXELS = 4_000_000  # per GIF frame
 LONGEST = 15.0          # seconds shown of a long GIF
@@ -69,9 +69,10 @@ class Gif:
 class Coming:
     """What is shown next, made ready in a thread while the present film goes on."""
 
-    def __init__(self, what):
-        self.what, self.scene, self.error, self.done = what, None, None, False
-        threading.Thread(target=self._run, daemon=True).start()
+    def __init__(self, what, ready=False):
+        self.what, self.scene, self.error, self.done = what, what, None, ready
+        if not ready:
+            threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         try:
@@ -94,13 +95,17 @@ class IdleScreen:
         self.gif_dir = Path(gif_dir)
         self.claude, self.hour = claude, hour
         self.scene = None       # name, or a Gif
-        self._start = self._length = 0.0
+        self._t = self._now = self._length = 0.0  # how far the scene is; when that was
+        self.step = 0.13        # most seconds that a scene moves on per picture
         self._turn = 0
         self._bag, self._gifs, self._broken = [], [], set()
         self._claude, self._claude_at = "idle", -1e9
         self._next = None                 # a Coming
         self._hurry = False               # a tap: don't wait for the end
         self._failed = set()              # films with a fault: not shown again
+        self.held = {}                    # films on the board's card: name -> seconds
+        self.turns = 0                    # counts every start of a scene
+        self._over, self._began = False, 0.0  # a film that the board plays has ended; it started then
 
     def _gif_files(self):
         try:
@@ -160,7 +165,8 @@ class IdleScreen:
 
     def play(self, scene, now):
         """scene: the name of a film, a Gif, or None for a dark screen."""
-        self.scene, self._start, self._length = scene, now, 10.0
+        self.scene, self._t, self._now, self._length = scene, 0.0, now, 10.0
+        self.turns, self._over, self._began = self.turns + 1, False, now
         if isinstance(scene, str):
             try:
                 self._length = load(scene).LENGTH
@@ -184,7 +190,7 @@ class IdleScreen:
             what = self._pick()
             if what is None:
                 return self.next(now)
-            self._next = Coming(what)
+            self._next = Coming(what, what in self.held)
         if not self._next.done:
             return
         ready, self._next = self._next, None
@@ -194,7 +200,42 @@ class IdleScreen:
         self._hurry = False
         self.play(ready.scene, now)
 
+    def _advance(self, now):
+        """After a hold-up the scene goes on where it was: a jump looks worse than a pause."""
+        self._t += min(max(0.0, now - self._now), self.step)
+        self._now = now
+
+    def on_board(self, now):
+        """The film that the board should play from its card, or None: then render() is needed.
+        Every new value of `turns` means: start it now."""
+        if self.scene is not None and self.scene not in self.held:
+            return None
+        over = self._over or now - self._began > self.held.get(self.scene, 0) + 4
+        self._t = self._length if over else min(now - self._began, self._length - 0.01)
+        self._now = now
+        turns = self.turns
+        self._change(now)
+        if over and self.turns == turns and self._next is None:  # nothing else to show: once more
+            self.play(self.scene, now)
+        return self.scene if self.scene in self.held else None
+
+    def ended(self, now):
+        """The board has played its film. False if that was much too soon: it can't read its card."""
+        self._over = True
+        return self.scene not in self.held or now - self._began > self.held[self.scene] / 2
+
     def render(self, now):
+        self._advance(now)
+        self._change(now)
+        for _ in range(len(ALL) + 1):  # a film with a fault makes room for the next one
+            picture = self._picture(now)
+            if picture:
+                return picture
+            self.next(now)
+        return Image.new("RGB", (W, H))
+
+    def _change(self, now):
+        """Another scene, if it is time for one."""
         if now - self._claude_at > 1.0:
             before, self._claude, self._claude_at = self._claude, self.claude(), now
             if self._claude == "working" and before != "working":
@@ -205,27 +246,20 @@ class IdleScreen:
                 self.play("needs_you", now)
         elif self.scene is None or self.scene == "needs_you":
             self.next(now)
-        elif self._hurry or now - self._start >= self._length:
+        elif self._hurry or self._t >= self._length:
             self._go_on(now)
-        elif self._next is None and now - self._start > self._length - EARLY:
+        elif self._next is None and self._t > self._length - EARLY:
             what = self._pick()
-            self._next = Coming(what) if what else None
-        for _ in range(len(ALL) + 1):  # a film with a fault makes room for the next one
-            picture = self._picture(now)
-            if picture:
-                return picture
-            self.next(now)
-        return Image.new("RGB", (W, H))
+            self._next = Coming(what, what in self.held) if what else None
 
     def _picture(self, now):
         """This moment of the scene, or None if it can't be drawn."""
-        t = max(0, int((now - self._start) * FPS + 1e-6)) / FPS
         if self.scene is None or self.scene in self._failed:
             return None
         try:
             if isinstance(self.scene, str):
-                return load(self.scene).draw(t % self._length, self._length)
-            return self.scene.render(t)
+                return load(self.scene).draw(self._t % self._length, self._length)
+            return self.scene.render(self._t)
         except Exception as e:
             if isinstance(self.scene, str):
                 self._fault(self.scene, e)
