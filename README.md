@@ -80,3 +80,7 @@ described in `PROTOCOL.md`.
 
     agent/.venv/bin/python tools/test.py    # everything, over a pretend board
     agent/.venv/bin/python tools/demo.py    # music, video and cards in build/ (needs ffmpeg)
+
+## License
+
+MIT, see `LICENSE`. The Outfit font (`agent/desktv/outfit.ttf`) has its own license, the SIL Open Font License: `agent/desktv/outfit-OFL.txt`.
